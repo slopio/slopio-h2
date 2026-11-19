@@ -44,6 +44,9 @@ pub trait SendSide {
 pub struct ConnectionWindow {
     /// §6.9.1: a DATA frame debits this window *and* its stream's.
     to_send: Cell<i32>,
+    /// Every DATA byte this window was ever debited for: what the peer's
+    /// WINDOW_UPDATEs are measured against.
+    sent: Cell<u64>,
     /// Debited by `padded_len`, padding included (§6.9.1).
     to_recv: Cell<i32>,
     pending_release: Cell<u32>,
@@ -81,7 +84,13 @@ impl ConnectionWindow {
             .filter(|remaining| *remaining >= 0)
             .ok_or(())?;
         self.to_send.set(debited);
+        self.sent.set(self.sent.get() + len as u64);
         Ok(())
+    }
+
+    /// DATA bytes sent on this connection since it opened.
+    pub fn sent(&self) -> u64 {
+        self.sent.get()
     }
 
     /// Called beside the WINDOW_UPDATE that carries it, so the ledger never
@@ -182,6 +191,7 @@ impl SharedConnection {
             // is announced by a WINDOW_UPDATE on stream 0.
             window: ConnectionWindow {
                 to_send: Cell::new(CONNECTION_INITIAL_WINDOW_SIZE as i32),
+                sent: Cell::new(0),
                 to_recv: Cell::new(CONNECTION_INITIAL_WINDOW_SIZE as i32),
                 pending_release: Cell::new(0),
                 release_threshold: recv_window / 2,

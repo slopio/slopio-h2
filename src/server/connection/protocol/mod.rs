@@ -39,9 +39,20 @@ pub(super) const FAULT_LIMIT: u32 = 100;
 /// request. PING and SETTINGS each force a frame back (CVE-2019-9512,
 /// CVE-2019-9515). A burst, cleared by progress, not a lifetime total.
 ///
-/// Known cost: a download crediting back half a §6.9.2 default window at a
-/// time spends one unit per 32 KiB and trips this past ~300 MB.
+/// A WINDOW_UPDATE paid for by DATA we sent is not counted: see
+/// [`DATA_PER_WINDOW_UPDATE`].
 pub(super) const CONTROL_FRAME_BURST: u32 = 10_000;
+
+/// DATA bytes sent that pay for one WINDOW_UPDATE, which then spends nothing
+/// of `CONTROL_FRAME_BURST`. A download is progress the peer makes without
+/// sending a request frame: all it sends is the credit, one for the stream
+/// and one for the connection every half window, and counted, those ended a
+/// download with §6.9.2's default windows at 167 MiB.
+///
+/// Well under what a client credits at a time (a few KiB at the least), and
+/// what a peer crediting a byte at a time does not reach. A WINDOW_UPDATE
+/// with no DATA behind it is counted as before.
+pub(super) const DATA_PER_WINDOW_UPDATE: u64 = 1024;
 
 /// Frames a peer may send in a row that a conforming one has no reason to
 /// send at all. Stricter than `CONTROL_FRAME_BURST` because these have no
@@ -95,6 +106,8 @@ pub struct Protocol<H: Handler> {
     faults: u32,
     control_frames: u32,
     odd_frames: u32,
+    /// How much of the DATA sent has paid for a WINDOW_UPDATE already.
+    window_updates_paid: u64,
     pings_sent: u64,
 }
 
@@ -354,6 +367,7 @@ impl<H: Handler> Protocol<H> {
             faults: 0,
             control_frames: 0,
             odd_frames: 0,
+            window_updates_paid: 0,
             pings_sent: 0,
         }
     }
@@ -522,6 +536,21 @@ impl<H: Handler> Protocol<H> {
         } else if self.control_frames > CONTROL_FRAME_BURST {
             self.fail_connection(ENHANCE_YOUR_CALM, "too many control frames");
         }
+    }
+
+    /// Whether DATA sent since the last one pays for this WINDOW_UPDATE:
+    /// [`DATA_PER_WINDOW_UPDATE`]. What is saved up is capped at a burst's
+    /// worth, so a long download does not buy a flood after it.
+    fn window_update_is_paid(&mut self) -> bool {
+        let sent = self.shared.window.sent();
+        let saved = CONTROL_FRAME_BURST as u64 * DATA_PER_WINDOW_UPDATE;
+        let paid = self.window_updates_paid.max(sent.saturating_sub(saved));
+        let pays = sent - paid >= DATA_PER_WINDOW_UPDATE;
+        self.window_updates_paid = match pays {
+            true => paid + DATA_PER_WINDOW_UPDATE,
+            false => paid,
+        };
+        pays
     }
 
     /// Event-driven checks never see a stream that sends no DATA, or a writer
@@ -806,8 +835,11 @@ impl<H: Handler> FrameHandler for Protocol<H> {
     /// §3.4: the first frame after the client preface must be its SETTINGS, and
     /// not an ACK.
     fn on_frame(&mut self, kind: FrameKind, _stream_id: StreamId, length: u32, flags: u8) {
-        // DATA is counted in `on_data`, where its padding is off.
-        if kind != FrameKind::Data {
+        // DATA is counted in `on_data`, where its padding is off. A
+        // WINDOW_UPDATE that DATA of ours paid for is neither counted nor
+        // progress: it clears no budget.
+        let paid = kind == FrameKind::WindowUpdate && self.window_update_is_paid();
+        if kind != FrameKind::Data && !paid {
             self.count_frame(FrameWorth::of(kind, length));
         }
 

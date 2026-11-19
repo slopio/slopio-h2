@@ -204,11 +204,10 @@ fn continuation_flood_with_empty_fragments() {
     assert_eq!(reason, "too many pointless frames");
 }
 
-/// Not a CVE: the known cost of the budget. A download credits back half a
-/// §6.9.2 default window at a time and trips `CONTROL_FRAME_BURST` past
-/// ~300 MB; the budget cannot tell it from a flood.
+/// Not a CVE. A WINDOW_UPDATE no DATA of ours paid for is a control frame
+/// like any other: nothing was sent, so nothing was there to credit.
 #[test]
-fn a_download_that_only_ever_sends_window_updates_trips_the_budget() {
+fn window_updates_with_no_data_behind_them_are_a_flood() {
     let mut bytes = preface();
     for _ in 0..super::super::protocol::CONTROL_FRAME_BURST + 1 {
         bytes.extend_from_slice(&frame(WINDOW_UPDATE, 0, 0, &32_768u32.to_be_bytes()));
@@ -216,9 +215,100 @@ fn a_download_that_only_ever_sends_window_updates_trips_the_budget() {
     let mut inbound = deliveries(&bytes);
     inbound.push(ReadEvent::Eof);
 
-    let (code, _) = goaway(&run_connection(inbound, |_, _| {}))
-        .expect("the budget cannot tell a chatty download from a flood");
+    let (code, reason) =
+        goaway(&run_connection(inbound, |_, _| {})).expect("the flood was answered with a GOAWAY");
     assert_eq!(code, ENHANCE_YOUR_CALM);
+    assert_eq!(reason, "too many control frames");
+}
+
+/// What each round of the download below credits back, on the stream and on
+/// the connection: as little as an honest client does at a time.
+const CREDITED_AT_A_TIME: u32 = 4096;
+
+/// More WINDOW_UPDATEs than the budget holds, two a round.
+const ROUNDS: u32 = super::super::protocol::CONTROL_FRAME_BURST / 2 + 1;
+
+/// Exactly what the peer below gives credit for: §6.9.2's first window, then
+/// every round's.
+async fn a_download_on_default_windows(stream: crate::server::Stream) {
+    stream.write_headers(
+        slopio::http::StatusCode::OK,
+        &slopio::http::HeaderMap::new(),
+    );
+    stream.write_data(&[7u8; 65_535]).await;
+    let chunk = [7u8; CREDITED_AT_A_TIME as usize];
+    for _ in 0..ROUNDS {
+        stream.write_data(&chunk).await;
+    }
+    stream.write_data_final(b"").await;
+}
+
+/// Regression: a download is progress with no request frame in it. All the
+/// peer sends is credit, and counted as control frames those ended the
+/// connection once there had been `CONTROL_FRAME_BURST` of them — 167 MiB on
+/// default windows.
+#[test]
+fn a_download_crediting_what_it_reads_is_not_a_flood() {
+    let mut first = preface();
+    first.extend_from_slice(&frame(
+        HEADERS,
+        FLAG_END_HEADERS | FLAG_END_STREAM,
+        1,
+        GET_BLOCK,
+    ));
+    let mut round = frame(WINDOW_UPDATE, 0, 1, &CREDITED_AT_A_TIME.to_be_bytes());
+    round.extend_from_slice(&frame(
+        WINDOW_UPDATE,
+        0,
+        0,
+        &CREDITED_AT_A_TIME.to_be_bytes(),
+    ));
+
+    // One round a delivery: the handler writes what a round credits before
+    // the next is read, as a peer crediting what it has read has it.
+    let mut inbound = vec![ReadEvent::Data(first).into()];
+    inbound.extend((0..ROUNDS).map(|_| ReadEvent::Data(round.clone()).into()));
+    inbound.push(ReadEvent::Eof.after(Duration::from_secs(1)));
+
+    let written = super::run_connection_with(inbound, |_, _| {}, a_download_on_default_windows);
+
+    assert_eq!(goaway(&written), None, "the credit was counted as a flood");
+    let sent: usize = written
+        .iter()
+        .filter(|f| f.kind == DATA)
+        .map(|f| f.payload.len())
+        .sum();
+    assert_eq!(sent, 65_535 + (ROUNDS * CREDITED_AT_A_TIME) as usize);
+    let last = written.iter().rfind(|f| f.kind == DATA).unwrap();
+    assert_eq!(last.flags & FLAG_END_STREAM, FLAG_END_STREAM);
+}
+
+/// DATA pays for the credit that answers it and no more: a peer crediting a
+/// byte at a time sends far more WINDOW_UPDATEs than the download paid for.
+#[test]
+fn a_download_does_not_pay_for_a_window_update_per_byte() {
+    use super::super::protocol::{CONTROL_FRAME_BURST, DATA_PER_WINDOW_UPDATE};
+
+    let mut bytes = preface();
+    bytes.extend_from_slice(&frame(
+        HEADERS,
+        FLAG_END_HEADERS | FLAG_END_STREAM,
+        1,
+        GET_BLOCK,
+    ));
+    // The echo handler's answer is all the DATA this connection ever sends.
+    let answer = b"read 0 bytes\n".len() as u64;
+    let paid = answer / DATA_PER_WINDOW_UPDATE;
+    for _ in 0..paid + CONTROL_FRAME_BURST as u64 + 1 {
+        bytes.extend_from_slice(&frame(WINDOW_UPDATE, 0, 0, &1u32.to_be_bytes()));
+    }
+    let mut inbound = deliveries(&bytes);
+    inbound.push(ReadEvent::Eof);
+
+    let (code, reason) =
+        goaway(&run_connection(inbound, |_, _| {})).expect("the flood was answered with a GOAWAY");
+    assert_eq!(code, ENHANCE_YOUR_CALM);
+    assert_eq!(reason, "too many control frames");
 }
 
 /// The strict budget must not trip on an RFC 7540 client sending a PRIORITY
