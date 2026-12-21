@@ -1,0 +1,15 @@
+# Its own workspace: nothing here is shared with what it checks.
+[workspace]
+
+[package]
+name = "trace-audit"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "trace", "logs"] }
+tokio = { version = "1", features = ["macros", "process", "rt", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
+tower = { version = "0.5", features = ["util"] }

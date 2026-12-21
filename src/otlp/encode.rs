@@ -116,7 +116,7 @@ fn span(out: &mut Vec<u8>, s: &SpanData) {
     varint_field(out, 6, kind(s.kind) as u64);
     fixed64(out, 7, nanos(s.start));
     fixed64(out, 8, nanos(s.end));
-    level(out, 9, s.level);
+    level(out, 9, s.level, &s.attributes);
     attributes(out, 9, s, &s.attributes);
     varint_field(out, 10, s.dropped_attributes.into());
     for e in &s.events {
@@ -159,7 +159,7 @@ fn status(out: &mut Vec<u8>, s: &SpanData) {
 fn event(out: &mut Vec<u8>, s: &SpanData, e: &Event) {
     fixed64(out, 1, nanos(e.time));
     string(out, 2, s.str(e.message));
-    level(out, 3, e.level);
+    level(out, 3, e.level, s.event_attributes(e));
     attributes(out, 3, s, s.event_attributes(e));
 }
 
@@ -200,8 +200,12 @@ fn severity(out: &mut Vec<u8>, level: Level) {
     string(out, 3, level.as_str());
 }
 
-/// Spans and their events have no field for it.
-fn level(out: &mut Vec<u8>, field: u32, level: Level) {
+/// Spans and their events have no field for it. A `level` of the caller's own
+/// stands instead: keys must be unique.
+fn level(out: &mut Vec<u8>, field: u32, level: Level, attributes: &[tracing::KeyValue]) {
+    if attributes.iter().any(|kv| kv.key == "level") {
+        return;
+    }
     message(out, field, |out| {
         string(out, 1, "level");
         message(out, 2, |out| any_string(out, level.as_str()));
@@ -441,14 +445,37 @@ mod tests {
         );
     }
 
+    /// `n` distinct keys, slices of one text.
+    fn keys(n: usize) -> impl Iterator<Item = &'static str> {
+        static TEXT: &str = match std::str::from_utf8(&[b'k'; 512]) {
+            Ok(text) => text,
+            Err(_) => unreachable!(),
+        };
+        (1..=n).map(|len| &TEXT[..len])
+    }
+
+    #[test]
+    fn a_level_of_the_callers_own_is_the_only_one() {
+        let batch = batch(|| {
+            let s = Span::root("s", Level::Info);
+            s.attr("level", "mine");
+            s.event_with(Level::Info, format_args!("e"), &[("level", "mine")]);
+        });
+        let span = &spans(&mut Vec::new(), &batch)[0];
+        for attributes in [&span.attributes, &span.events[0].attributes] {
+            assert_eq!(attributes.len(), 1);
+            assert_eq!(attributes[0].value.as_ref().unwrap().value, string("mine"));
+        }
+    }
+
     /// Lengths of one, two and three bytes, the ones past the first moving
     /// the message up: a full span, and a batch of 400 more.
     #[test]
     fn long_messages_take_longer_lengths() {
         let batch = batch(|| {
             let big = Span::root("big", Level::Info);
-            (0..200).for_each(|_| {
-                big.attr("key", "value");
+            keys(200).for_each(|key| {
+                big.attr(key, "value");
                 big.event(Level::Info, format_args!("event"));
             });
             drop(big);

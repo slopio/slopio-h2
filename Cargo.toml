@@ -14,7 +14,7 @@ categories = [
 license = "MIT"
 repository = "https://github.com/slopio/slopio-h2"
 # Benchmarks stay local, and CI stays out of the crate.
-exclude = ["/bench", "/examples/bench_router.rs", "/.github"]
+exclude = ["/bench", "/examples/bench_router.rs", "/.github", "/tools"]
 
 [package.metadata.docs.rs]
 features = ["grpc", "tls", "otlp"]
@@ -51,6 +51,11 @@ required-features = ["grpc"]
 [[example]]
 name = "telemetry_server"
 path = "examples/telemetry_server.rs"
+required-features = ["otlp"]
+
+[[example]]
+name = "trace_cases"
+path = "examples/trace_cases.rs"
 required-features = ["otlp"]
 
 [[example]]

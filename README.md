@@ -58,6 +58,17 @@ collector; `examples/telemetry_server.rs` shows it end to end, and
 `examples/otlp_sink.rs` prints what is sent. Events recorded outside any span
 go to the logs service, which Jaeger does not have.
 
+`tools/trace-audit` checks an export rather than printing it, on `tonic` and
+OpenTelemetry's own messages, with no code of ours: ids, parents, times, unique
+keys, and that no record went missing. It can also be slow, refuse requests or
+have no logs service. `examples/trace_cases.rs` gives it edge cases:
+
+```sh
+cargo build --example trace_cases --features otlp
+cd tools/trace-audit
+cargo run -- --listen 127.0.0.1:0 -- ../../target/debug/examples/trace_cases
+```
+
 The encoder is written by hand rather than with `prost`, and will stay so
 until Rust's allocator API (`allocator_api`) is stable. A span's strings live
 in its own arena, while a `prost` message owns its fields as `String`s and
@@ -74,6 +85,7 @@ the tests.
   ends run.
 - `src/grpc`: gRPC over either end.
 - `src/otlp`: span export over OTLP/gRPC.
+- `tools/trace-audit`: an independent check of what `src/otlp` sends.
 - `tests` modules under `src`: deterministic, frame by frame on the
   runtime's simulated I/O. `tests`: both ends against each other over a
   real socket.
