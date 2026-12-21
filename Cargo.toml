@@ -54,6 +54,11 @@ path = "examples/telemetry_server.rs"
 required-features = ["otlp"]
 
 [[example]]
+name = "otlp_sink"
+path = "examples/otlp_sink.rs"
+required-features = ["otlp"]
+
+[[example]]
 name = "grpc_load"
 path = "examples/grpc_load.rs"
 required-features = ["grpc"]

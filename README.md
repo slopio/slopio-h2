@@ -54,7 +54,9 @@ to start rather than fall back.
 
 Behind the `otlp` feature, off by default. `OtlpCollector` exports the
 runtime's spans over OTLP/gRPC to Jaeger, Tempo or an OpenTelemetry
-collector; `examples/telemetry_server.rs` shows it end to end.
+collector; `examples/telemetry_server.rs` shows it end to end, and
+`examples/otlp_sink.rs` prints what is sent. Events recorded outside any span
+go to the logs service, which Jaeger does not have.
 
 The encoder is written by hand rather than with `prost`, and will stay so
 until Rust's allocator API (`allocator_api`) is stable. A span's strings live

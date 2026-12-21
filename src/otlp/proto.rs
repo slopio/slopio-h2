@@ -1,5 +1,6 @@
-//! The OTLP trace messages, from opentelemetry-proto v1
-//! (`collector/trace/v1`, `trace/v1`, `resource/v1`, `common/v1`). Fields this
+//! The OTLP trace and log messages, from opentelemetry-proto v1
+//! (`collector/{trace,logs}/v1`, `trace/v1`, `logs/v1`, `resource/v1`,
+//! `common/v1`). Fields this
 //! exporter never sets are left out; their tags stay reserved.
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -170,4 +171,54 @@ pub mod any_value {
         #[prost(double, tag = "4")]
         DoubleValue(f64),
     }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ExportLogsServiceRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub resource_logs: Vec<ResourceLogs>,
+}
+
+/// Its `partial_success` is not read.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ExportLogsServiceResponse {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ResourceLogs {
+    #[prost(message, optional, tag = "1")]
+    pub resource: Option<Resource>,
+    #[prost(message, repeated, tag = "2")]
+    pub scope_logs: Vec<ScopeLogs>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ScopeLogs {
+    #[prost(message, optional, tag = "1")]
+    pub scope: Option<InstrumentationScope>,
+    #[prost(message, repeated, tag = "2")]
+    pub log_records: Vec<LogRecord>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct LogRecord {
+    #[prost(fixed64, tag = "1")]
+    pub time_unix_nano: u64,
+    /// 1 to 24, by fours from `TRACE` to `FATAL`.
+    #[prost(int32, tag = "2")]
+    pub severity_number: i32,
+    #[prost(string, tag = "3")]
+    pub severity_text: String,
+    #[prost(message, optional, tag = "5")]
+    pub body: Option<AnyValue>,
+    #[prost(message, repeated, tag = "6")]
+    pub attributes: Vec<KeyValue>,
+    #[prost(uint32, tag = "7")]
+    pub dropped_attributes_count: u32,
+    #[prost(fixed32, tag = "8")]
+    pub flags: u32,
+    /// Empty outside a trace.
+    #[prost(bytes = "vec", tag = "9")]
+    pub trace_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "10")]
+    pub span_id: Vec<u8>,
 }

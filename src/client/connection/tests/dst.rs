@@ -428,7 +428,6 @@ fn run(seed: u64, journal: Option<&Slot>) -> Result<Report, String> {
             })
             .await
         },
-        None,
         |run| run(),
     );
 
@@ -584,7 +583,6 @@ fn a_server_that_stops_reading_does_not_hold_the_connection() {
             })
             .await
         },
-        None,
         |run| run(),
     );
 

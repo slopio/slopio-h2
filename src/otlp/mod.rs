@@ -1,5 +1,7 @@
 //! Span export to an OTLP backend (Tempo, Jaeger, an OpenTelemetry collector)
-//! over OTLP/gRPC, as a collector for the runtime's tracing:
+//! over OTLP/gRPC, as a collector for the runtime's tracing. Events recorded
+//! outside any span go to its logs service, which a traces-only backend such as
+//! Jaeger does not have: it refuses them, and they are lost.
 //!
 //! ```ignore
 //! let endpoint = "127.0.0.1:4317".parse()?;
@@ -19,14 +21,15 @@ use std::time::Duration;
 
 use slopio::net::BufRingSpec;
 use slopio::runtime::time::timeout;
-use slopio::tracing::{Collector, SpanWrapper, thread_id};
+use slopio::tracing::{Batch, Collector, thread_id};
 
 use crate::client::{PlainText, PlainTextClient};
 use crate::grpc::GrpcClient;
 
-const EXPORT_PATH: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+const TRACES: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+const LOGS: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
 
-/// A batch still unanswered after this is dropped.
+/// A request still unanswered after this is given up, what it held lost.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the encoding buffer keeps between batches. A burst may grow it past
@@ -73,20 +76,37 @@ impl<U: BufRingSpec + 'static> OtlpCollector<U> {
 }
 
 impl<U: BufRingSpec + 'static> Collector for OtlpCollector<U> {
-    async fn process(&mut self, batch: Vec<SpanWrapper>) {
-        encode::export_request(&mut self.buffer, &self.resource, &batch);
-        drop(batch);
-        // A failed export loses its batch; the client reconnects for the next one.
-        let _ = timeout(EXPORT_TIMEOUT, self.export()).await;
+    async fn export(&mut self, batch: &Batch) {
+        let mut spans = batch.spans().peekable();
+        while spans.peek().is_some() {
+            encode::trace_request(&mut self.buffer, &self.resource, &mut spans);
+            self.send(TRACES).await;
+        }
+        let mut events = batch.events().peekable();
+        while events.peek().is_some() {
+            encode::logs_request(&mut self.buffer, &self.resource, &mut events);
+            self.send(LOGS).await;
+        }
+        if batch.dropped() > 0 {
+            encode::lost_request(&mut self.buffer, &self.resource, batch.dropped());
+            self.send(LOGS).await;
+        }
+        self.buffer.clear();
         self.buffer.shrink_to(BUFFER_KEPT);
     }
 }
 
 impl<U: BufRingSpec + 'static> OtlpCollector<U> {
+    /// Send the request in `buffer`. A failed one is lost; the client
+    /// reconnects for the next.
+    async fn send(&self, path: &str) {
+        let _ = timeout(EXPORT_TIMEOUT, self.call(path)).await;
+    }
+
     /// The response is waited for, the call cancelled otherwise, but not read:
     /// a partial success is nothing this exporter could act on.
-    async fn export(&self) -> Result<(), ()> {
-        let call = self.client.call(EXPORT_PATH).await.map_err(drop)?;
+    async fn call(&self, path: &str) -> Result<(), ()> {
+        let call = self.client.call(path).await.map_err(drop)?;
         call.write_framed_final(&self.buffer).await.map_err(drop)?;
         match call.status().await.is_ok() {
             true => Ok(()),

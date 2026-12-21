@@ -308,7 +308,6 @@ fn run(seed: u64, journal: Option<&Slot>) -> Result<Report, String> {
             }
             ended
         },
-        None,
         |run| run(),
     );
 

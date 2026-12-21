@@ -601,7 +601,6 @@ fn run(seed: u64, journal: Option<&Slot>) -> Result<Summary, String> {
                 }
             }
         },
-        None,
         |run| run(),
     );
 

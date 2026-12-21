@@ -95,7 +95,6 @@ fn handshake(mut inbound: Vec<ReadEvent>) -> (io::Result<Settings>, Vec<u8>) {
             })
             .await
         },
-        None,
         |run| run(),
     );
 
@@ -125,7 +124,6 @@ where
             })
             .await
         },
-        None,
         |run| run(),
     );
 
@@ -288,7 +286,6 @@ fn a_silent_server_does_not_hold_the_connection_for_ever() {
             })
             .await
         },
-        None,
         |run| run(),
     );
 
@@ -1887,7 +1884,6 @@ fn a_peer_that_stops_reading_does_not_hold_the_goodbye() {
             })
             .await
         },
-        None,
         |run| run(),
     );
 

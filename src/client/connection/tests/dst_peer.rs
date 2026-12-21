@@ -452,7 +452,6 @@ fn run(seed: u64, journal: Option<&Slot>) -> Result<Summary, String> {
             })
             .await
         },
-        None,
         |run| run(),
     );
 

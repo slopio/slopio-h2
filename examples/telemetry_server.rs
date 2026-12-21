@@ -2,6 +2,7 @@
 //! OTLP/gRPC to Jaeger, Tempo or an OpenTelemetry collector.
 //!
 //!     podman run --rm -p 16686:16686 -p 4317:4317 docker.io/jaegertracing/jaeger
+//!     # or, to print what is sent: cargo run --example otlp_sink --features otlp
 //!     cargo run --example telemetry_server --features otlp
 //!     curl --http2-prior-knowledge http://localhost:8080/hello
 //!     curl --http2-prior-knowledge http://localhost:8080/hello -d 'a body'
@@ -22,9 +23,9 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use slopio::http::{HeaderMap, Method, StatusCode, header};
+use slopio::http::{HeaderMap, Method, StatusCode};
 use slopio::runtime::time::Sleep;
-use slopio::tracing::{self, KeyValue, Level, Span, SpanKind, Status};
+use slopio::tracing::{self, Context, Instrument, Level, Span, SpanKind};
 use slopio_h2::otlp::{OtlpCollector, OtlpService};
 use slopio_h2::server::{Params, Router, Server, ServerSettings, ServerTransport, Stream};
 
@@ -76,6 +77,8 @@ async fn serve() {
         .route(Method::GET, "/users/{id}", user);
 
     let settings = ServerSettings::new(([0, 0, 0, 0], 8080), ServerTransport::Plain);
+    // Outside any span: exported as a log, which Jaeger does not take.
+    slopio::info!("serving on port {}", 8080);
     if let Err(e) = Server::new(settings).run::<ServerRing, _>(routes).await {
         eprintln!("server error: {e}");
     }
@@ -83,54 +86,60 @@ async fn serve() {
 
 // ---- Routes ----------------------------------------------------------------
 //
-// Each runs in a task of its own, and a span belongs to its task: the one a
-// route opens first is the root of its request's spans, and the span every
-// event and attribute after it goes to. Held for the whole exchange, the
-// answer included: dropping it ends the span, and the worker's collector
-// exports it.
+// Each runs in its request's span, which ends with it, the answer included.
+// What a route records goes to the span it runs in, and the spans it opens
+// hang under it.
 
 async fn hello(stream: Stream, params: Params) {
-    let _request = request_span(&stream, params);
-    let received = read(&stream).await;
-    respond(
-        stream,
-        StatusCode::OK,
-        &format!("{received} bytes of body read\n"),
-    )
+    let span = request_span(&stream, params);
+    async {
+        let received = read(&stream).await;
+        let answer = format!("{received} bytes of body read\n");
+        respond(stream, StatusCode::OK, &answer).await;
+    }
+    .instrument(span)
     .await;
 }
 
 async fn slow(stream: Stream, params: Params) {
-    let _request = request_span(&stream, params);
-    read(&stream).await;
-    {
+    let span = request_span(&stream, params);
+    async {
+        read(&stream).await;
         // Spans are timed by the runtime's clock, read once per turn of the
         // event loop: one that ends in the turn it began lasts 0 µs, as
         // `read body` does for a small body. This one spans a sleep.
-        let _wait = tracing::new_span("wait", Level::Info);
-        Sleep::during(Duration::from_millis(100)).await;
+        Sleep::during(Duration::from_millis(100))
+            .instrument(Span::new("wait", Level::Info))
+            .await;
+        respond(stream, StatusCode::OK, "slept 100 ms\n").await;
     }
-    respond(stream, StatusCode::OK, "slept 100 ms\n").await;
+    .instrument(span)
+    .await;
 }
 
 async fn fail(stream: Stream, params: Params) {
-    let _request = request_span(&stream, params);
-    read(&stream).await;
-    tracing::event(Level::Error, "failing on purpose");
-    respond(
-        stream,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "failed on purpose\n",
-    )
+    let span = request_span(&stream, params);
+    async {
+        read(&stream).await;
+        slopio::error!("failing on purpose");
+        let status = StatusCode::INTERNAL_SERVER_ERROR;
+        respond(stream, status, "failed on purpose\n").await;
+    }
+    .instrument(span)
     .await;
 }
 
 async fn user(stream: Stream, params: Params) {
     let id = params.get(&stream, 0).unwrap_or("").to_owned();
+    let span = request_span(&stream, params);
     // The id is the request's, not the route's: an attribute, never the name.
-    let _request = request_span(&stream, params).attr_dyn("app.user.id", &id);
-    read(&stream).await;
-    respond(stream, StatusCode::OK, &format!("user {id}\n")).await;
+    span.attr_str("app.user.id", &id);
+    async {
+        read(&stream).await;
+        respond(stream, StatusCode::OK, &format!("user {id}\n")).await;
+    }
+    .instrument(span)
+    .await;
 }
 
 // ---- Telemetry -------------------------------------------------------------
@@ -141,58 +150,42 @@ async fn user(stream: Stream, params: Params) {
 /// route: the conventions would have `GET /users/{id}`, but a span's name is
 /// a `&'static str`, so the method is an attribute only.
 fn request_span(stream: &Stream, params: Params) -> Span {
-    let caller = stream
-        .fields()
-        .get("traceparent")
-        .and_then(|value| value.to_str().ok())
-        .and_then(tracing::extract);
+    let field = |name: &str| stream.fields().get(name).and_then(|v| v.to_str().ok());
+    let caller: Option<Context> = field("traceparent").and_then(|value| value.parse().ok());
     let span = match caller {
-        Some(parent) => tracing::new_trace_with_parent(params.route(), Level::Info, parent),
-        None => tracing::new_trace(params.route(), Level::Info),
+        Some(caller) => Span::under(caller, params.route(), Level::Info),
+        None => Span::root(params.route(), Level::Info),
     };
 
-    let span = span
-        .kind(SpanKind::Server)
-        .attr_dyn(
-            "http.request.method",
-            stream.method().map_or("_OTHER", Method::as_str),
-        )
-        .attr(KeyValue::new("http.route", params.route()))
-        .attr_dyn("url.path", stream.path().unwrap_or(""))
-        .attr(KeyValue::new("network.protocol.version", "2"));
-    let span = match stream
-        .fields()
-        .get(header::USER_AGENT)
-        .and_then(|value| value.to_str().ok())
-    {
-        Some(agent) => span.attr_dyn("user_agent.original", agent),
-        None => span,
-    };
-    match stream.peer_addr() {
-        Some(peer) => span.attr_dyn("client.address", &peer.ip().to_string()),
-        None => span,
+    span.set_kind(SpanKind::Server);
+    let method = stream.method().map_or("_OTHER", Method::as_str);
+    span.attr_str("http.request.method", method);
+    span.attr("http.route", params.route());
+    span.attr_str("url.path", stream.path().unwrap_or(""));
+    span.attr("network.protocol.version", "2");
+    if let Some(agent) = field("user-agent") {
+        span.attr_str("user_agent.original", agent);
     }
+    if let Some(peer) = stream.peer_addr() {
+        span.attr_str("client.address", &peer.ip().to_string());
+    }
+    span
 }
 
-/// The body, read under a child span that nests under the request's for as
-/// long as it is held.
+/// The body, read under a span of its own.
 async fn read(stream: &Stream) -> usize {
-    let received = {
-        let _read = tracing::new_span("read body", Level::Info);
-        read_body(stream).await
-    };
-    tracing::span_set_attribute(KeyValue::new("http.request.body.size", received as i64));
+    let received = read_body(stream)
+        .instrument(Span::new("read body", Level::Info))
+        .await;
+    tracing::attr("http.request.body.size", received as i64);
     received
 }
 
 async fn respond(stream: Stream, status: StatusCode, body: &str) {
-    tracing::span_set_attribute(KeyValue::new(
-        "http.response.status_code",
-        i64::from(status.as_u16()),
-    ));
+    tracing::attr("http.response.status_code", i64::from(status.as_u16()));
     // A server span fails on a 5xx only: a 4xx is the client's error.
     if status.is_server_error() {
-        tracing::span_set_status(Status::Error("failed on purpose"));
+        tracing::set_error(format_args!("answered {status}"));
     }
     stream.write_headers(status, &HeaderMap::new());
     stream.write_data_final(body.as_bytes()).await;

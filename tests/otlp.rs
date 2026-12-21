@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use slopio::http::{HeaderMap, StatusCode};
 use slopio::runtime::time::Sleep;
-use slopio::tracing::{Level, new_trace};
+use slopio::tracing::{Level, Span};
 use slopio::{main_thread_traced, main_thread_with, spawn};
 use slopio_h2::grpc::{GrpcCall, Status, service};
 use slopio_h2::otlp::proto::{ExportTraceServiceRequest, ExportTraceServiceResponse};
@@ -91,7 +91,7 @@ fn a_closed_span_reaches_the_otlp_endpoint() {
             move || OtlpCollector::<ClientRing>::new(endpoint, &service),
             async move {
                 spawn(async {
-                    drop(new_trace("exported_span", Level::Info));
+                    drop(Span::root("exported_span", Level::Info));
                 });
                 // The server binds in its own task; a failed export loses its
                 // batch, so keep closing spans until one lands.
@@ -101,7 +101,7 @@ fn a_closed_span_reaches_the_otlp_endpoint() {
                     }
                     Sleep::during(Duration::from_millis(50)).await;
                     spawn(async {
-                        drop(new_trace("exported_span", Level::Info));
+                        drop(Span::root("exported_span", Level::Info));
                     });
                 }
             },

@@ -214,7 +214,6 @@ fn run_writes<H: crate::server::Handler>(
             )
             .await;
         },
-        None,
         |run| run(),
     );
 

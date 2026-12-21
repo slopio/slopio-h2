@@ -882,7 +882,6 @@ mod tests {
         RuntimeInner::simulated(fake).block_on::<PoolRing, _>(
             // Spawned from inside: `spawn` needs the runtime already running.
             async move { slopio::runtime::spawn(app).await },
-            None,
             |run| run(),
         )
     }

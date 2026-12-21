@@ -6,15 +6,19 @@
 //! Field numbers are opentelemetry-proto v1's; a field at its default is left
 //! out, as protobuf's own encoders do.
 
+use std::iter::Peekable;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use slopio::tracing::SpanWrapper;
-use slopio::tracing::types::{self, SpanData, SpanId};
+use slopio::tracing::{self, Context, Event, Level, LooseEvent, SpanData, SpanId, Str, Value};
 
 use super::proto::{SpanFlags, SpanKind, StatusCode};
 use crate::grpc::PREFIX_LEN;
 
 const SCOPE_NAME: &str = "slopio";
+
+/// A request takes no more records once past this: a backend refuses a
+/// message over 4 MiB by default, and the largest span is far below the rest.
+const FULL: usize = 2 * 1024 * 1024;
 
 const VARINT: u32 = 0;
 const FIXED64: u32 = 1;
@@ -22,9 +26,58 @@ const LEN: u32 = 2;
 const FIXED32: u32 = 5;
 
 /// `out` is cleared, then holds one gRPC message: its 5-byte prefix, then an
-/// `ExportTraceServiceRequest`. `resource` is a `Resource`'s encoded body,
-/// from [`resource`].
-pub(super) fn export_request(out: &mut Vec<u8>, resource: &[u8], batch: &[SpanWrapper]) {
+/// `ExportTraceServiceRequest` of the next spans, as many as fit. `resource`
+/// is a `Resource`'s encoded body, from [`resource_attribute`].
+pub(super) fn trace_request<'a>(
+    out: &mut Vec<u8>,
+    resource: &[u8],
+    spans: &mut Peekable<impl Iterator<Item = &'a SpanData>>,
+) {
+    request(out, resource, |out| {
+        while out.len() < FULL
+            && let Some(data) = spans.next()
+        {
+            // ScopeSpans.spans
+            message(out, 2, |out| span(out, data));
+        }
+    });
+}
+
+/// Like [`trace_request`], an `ExportLogsServiceRequest` of the next events.
+pub(super) fn logs_request<'a>(
+    out: &mut Vec<u8>,
+    resource: &[u8],
+    events: &mut Peekable<impl Iterator<Item = LooseEvent<'a>>>,
+) {
+    request(out, resource, |out| {
+        while out.len() < FULL
+            && let Some(event) = events.next()
+        {
+            // ScopeLogs.log_records
+            message(out, 2, |out| log(out, &event));
+        }
+    });
+}
+
+/// An `ExportLogsServiceRequest` of one record: `lost` spans or events never
+/// reached the collector.
+pub(super) fn lost_request(out: &mut Vec<u8>, resource: &[u8], lost: u64) {
+    request(out, resource, |out| {
+        message(out, 2, |out| {
+            fixed64(out, 1, nanos(SystemTime::now()));
+            severity(out, Level::Warn);
+            let body = "spans or events lost, the collector being behind";
+            message(out, 5, |out| any_string(out, body));
+            message(out, 6, |out| {
+                string(out, 1, "count");
+                message(out, 2, |out| any_int(out, lost as i64));
+            });
+        });
+    });
+}
+
+/// What the traces and the logs requests share, down to the field numbers.
+fn request(out: &mut Vec<u8>, resource: &[u8], records: impl FnOnce(&mut Vec<u8>)) {
     out.clear();
     out.extend_from_slice(&[0; PREFIX_LEN]);
     // ExportTraceServiceRequest.resource_spans
@@ -35,10 +88,7 @@ pub(super) fn export_request(out: &mut Vec<u8>, resource: &[u8], batch: &[SpanWr
         message(out, 2, |out| {
             // ScopeSpans.scope, InstrumentationScope.name
             message(out, 1, |out| string(out, 1, SCOPE_NAME));
-            for span in batch {
-                // ScopeSpans.spans
-                message(out, 2, |out| self::span(out, &span.data));
-            }
+            records(out);
         });
     });
     // No compression: the flag stays 0.
@@ -52,99 +102,144 @@ pub(super) fn resource_attribute(out: &mut Vec<u8>, key: &str, value: &str) {
     // Resource.attributes
     message(out, 1, |out| {
         string(out, 1, key);
-        message(out, 2, |out| string(out, 1, value));
+        message(out, 2, |out| any_string(out, value));
     });
 }
 
 fn span(out: &mut Vec<u8>, s: &SpanData) {
     bytes(out, 1, &s.trace_id.to_bytes());
-    bytes(out, 2, &s.span_id.to_bytes());
-    if s.parent_span_id != SpanId::INVALID {
-        bytes(out, 4, &s.parent_span_id.to_bytes());
+    bytes(out, 2, &s.id.to_bytes());
+    if s.parent != SpanId::INVALID {
+        bytes(out, 4, &s.parent.to_bytes());
     }
     string(out, 5, s.name);
-    varint_field(out, 6, kind(s.span_kind) as u64);
-    fixed64(out, 7, nanos(s.start_time));
-    fixed64(out, 8, nanos(s.end_time));
-    for kv in &s.attributes {
-        message(out, 9, |out| attribute(out, kv));
+    varint_field(out, 6, kind(s.kind) as u64);
+    fixed64(out, 7, nanos(s.start));
+    fixed64(out, 8, nanos(s.end));
+    level(out, 9, s.level);
+    attributes(out, 9, s, &s.attributes);
+    varint_field(out, 10, s.dropped_attributes.into());
+    for e in &s.events {
+        message(out, 11, |out| event(out, s, e));
     }
-    varint_field(out, 10, s.dropped_attributes_count.into());
-    for e in &s.events.events {
-        message(out, 11, |out| event(out, e));
-    }
-    varint_field(out, 12, s.events.dropped_count.into());
+    varint_field(out, 12, s.dropped_events.into());
     for l in &s.links {
         message(out, 13, |out| link(out, l));
     }
-    varint_field(out, 14, s.dropped_links_count.into());
-    message(out, 15, |out| status(out, &s.status));
+    varint_field(out, 14, s.dropped_links.into());
+    message(out, 15, |out| status(out, s));
 
     let mut flags = SpanFlags::SAMPLED | SpanFlags::CONTEXT_HAS_IS_REMOTE;
-    if s.parent_span_is_remote {
+    if s.parent_is_remote {
         flags |= SpanFlags::CONTEXT_IS_REMOTE;
     }
     fixed32(out, 16, flags);
 }
 
-fn kind(k: types::SpanKind) -> SpanKind {
+fn kind(k: tracing::SpanKind) -> SpanKind {
     match k {
-        types::SpanKind::Internal => SpanKind::Internal,
-        types::SpanKind::Server => SpanKind::Server,
-        types::SpanKind::Client => SpanKind::Client,
-        types::SpanKind::Producer => SpanKind::Producer,
-        types::SpanKind::Consumer => SpanKind::Consumer,
+        tracing::SpanKind::Internal => SpanKind::Internal,
+        tracing::SpanKind::Server => SpanKind::Server,
+        tracing::SpanKind::Client => SpanKind::Client,
+        tracing::SpanKind::Producer => SpanKind::Producer,
+        tracing::SpanKind::Consumer => SpanKind::Consumer,
     }
 }
 
-fn status(out: &mut Vec<u8>, s: &types::Status) {
-    let (code, message) = match s {
-        types::Status::Unset => (StatusCode::Unset, ""),
-        types::Status::Ok => (StatusCode::Ok, ""),
-        types::Status::Error(message) => (StatusCode::Error, *message),
+fn status(out: &mut Vec<u8>, s: &SpanData) {
+    let (code, message) = match s.status {
+        tracing::Status::Unset => (StatusCode::Unset, Str::Static("")),
+        tracing::Status::Ok => (StatusCode::Ok, Str::Static("")),
+        tracing::Status::Error(message) => (StatusCode::Error, message),
     };
-    string(out, 2, message);
+    string(out, 2, s.str(message));
     varint_field(out, 3, code as u64);
 }
 
-fn event(out: &mut Vec<u8>, e: &types::SpanEvent) {
-    fixed64(out, 1, nanos(e.timestamp));
-    string(out, 2, e.name);
-    for kv in &e.attributes {
-        message(out, 3, |out| attribute(out, kv));
+fn event(out: &mut Vec<u8>, s: &SpanData, e: &Event) {
+    fixed64(out, 1, nanos(e.time));
+    string(out, 2, s.str(e.message));
+    level(out, 3, e.level);
+    attributes(out, 3, s, s.event_attributes(e));
+}
+
+fn link(out: &mut Vec<u8>, l: &Context) {
+    bytes(out, 1, &l.trace_id.to_bytes());
+    bytes(out, 2, &l.span.to_bytes());
+    let mut flags = SpanFlags::SAMPLED | SpanFlags::CONTEXT_HAS_IS_REMOTE;
+    if l.remote {
+        flags |= SpanFlags::CONTEXT_IS_REMOTE;
+    }
+    fixed32(out, 6, flags);
+}
+
+fn log(out: &mut Vec<u8>, e: &LooseEvent<'_>) {
+    fixed64(out, 1, nanos(e.event.time));
+    severity(out, e.event.level);
+    message(out, 5, |out| any_string(out, e.data.str(e.event.message)));
+    attributes(out, 6, e.data, e.data.event_attributes(e.event));
+    varint_field(out, 7, e.data.dropped_attributes.into());
+    if let Some(context) = e.context {
+        fixed32(out, 8, SpanFlags::SAMPLED);
+        bytes(out, 9, &context.trace_id.to_bytes());
+        bytes(out, 10, &context.span.to_bytes());
     }
 }
 
-fn link(out: &mut Vec<u8>, l: &types::SpanLink) {
-    bytes(out, 1, &l.trace_id.to_bytes());
-    bytes(out, 2, &l.span_id.to_bytes());
-    fixed32(out, 6, SpanFlags::SAMPLED);
+/// `LogRecord.severity_number` and `severity_text`.
+fn severity(out: &mut Vec<u8>, level: Level) {
+    let number = match level {
+        Level::Off => 0,
+        Level::Trace => 1,
+        Level::Debug => 5,
+        Level::Info => 9,
+        Level::Warn => 13,
+        Level::Error => 17,
+    };
+    varint_field(out, 2, number);
+    string(out, 3, level.as_str());
 }
 
-/// A `KeyValue`, its value an `AnyValue`. A value at its default is still
-/// written: the oneof says which it is.
-fn attribute(out: &mut Vec<u8>, kv: &types::KeyValue) {
-    string(out, 1, kv.key);
-    message(out, 2, |out| match kv.value {
-        types::Value::Str(s) => {
-            tag(out, 1, LEN);
-            varint(out, s.len() as u64);
-            out.extend_from_slice(s.as_bytes());
-        }
-        types::Value::Bool(b) => {
-            tag(out, 2, VARINT);
-            varint(out, b.into());
-        }
-        // int64: a negative one takes all ten bytes.
-        types::Value::I64(i) => {
-            tag(out, 3, VARINT);
-            varint(out, i as u64);
-        }
-        types::Value::F64(f) => {
-            tag(out, 4, FIXED64);
-            out.extend_from_slice(&f.to_le_bytes());
-        }
+/// Spans and their events have no field for it.
+fn level(out: &mut Vec<u8>, field: u32, level: Level) {
+    message(out, field, |out| {
+        string(out, 1, "level");
+        message(out, 2, |out| any_string(out, level.as_str()));
     });
+}
+
+/// `KeyValue`s of `s`, their values `AnyValue`s. A value at its default is
+/// still written: the oneof says which it is.
+fn attributes(out: &mut Vec<u8>, field: u32, s: &SpanData, attributes: &[tracing::KeyValue]) {
+    for kv in attributes {
+        message(out, field, |out| {
+            string(out, 1, kv.key);
+            message(out, 2, |out| match kv.value {
+                Value::Str(text) => any_string(out, s.str(text)),
+                Value::Bool(b) => {
+                    tag(out, 2, VARINT);
+                    varint(out, b.into());
+                }
+                Value::I64(i) => any_int(out, i),
+                Value::F64(f) => {
+                    tag(out, 4, FIXED64);
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+            });
+        });
+    }
+}
+
+fn any_string(out: &mut Vec<u8>, s: &str) {
+    tag(out, 1, LEN);
+    varint(out, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// An int64: a negative one takes all ten bytes.
+fn any_int(out: &mut Vec<u8>, i: i64) {
+    tag(out, 3, VARINT);
+    varint(out, i as u64);
 }
 
 /// A time before the epoch is 0, which OTLP reads as unknown.
@@ -234,89 +329,85 @@ fn varint_into(out: &mut [u8; 10], mut value: u64) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use prost::Message;
-    use slopio::tracing::types::{KeyValue, SpanEvent, SpanLink, TraceId};
+    use slopio::tracing::{Batch, Exporter, Span, event_with};
 
-    use super::super::proto::{ExportTraceServiceRequest, any_value::Value};
+    use super::super::proto::{
+        ExportLogsServiceRequest, ExportTraceServiceRequest, any_value::Value,
+    };
     use super::*;
 
-    fn at(nanos: u64) -> SystemTime {
-        UNIX_EPOCH + Duration::from_nanos(nanos)
+    const REMOTE: &str = "00-0102030405060708090a0b0c0d0e0f10-2122232425262728-01";
+
+    /// What `record` leaves for the collector.
+    fn batch(record: impl FnOnce()) -> Batch {
+        let exporter = Exporter::install();
+        record();
+        exporter.try_next().expect("something recorded")
     }
 
-    fn span(name: &'static str, parent: Option<u64>) -> SpanWrapper {
-        SpanWrapper::new(SpanData {
-            trace_id: TraceId::from(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128),
-            span_id: SpanId::from(0x1112_1314_1516_1718u64),
-            parent_span_id: parent.map_or(SpanId::INVALID, SpanId::from),
-            parent_span_is_remote: parent.is_some(),
-            name,
-            span_kind: types::SpanKind::Server,
-            start_time: at(1_000),
-            end_time: at(2_000),
-            attributes: Default::default(),
-            dropped_attributes_count: 3,
-            events: Default::default(),
-            links: Default::default(),
-            dropped_links_count: 0,
-            status: types::Status::Unset,
-        })
-    }
-
-    fn decode(framed: &[u8]) -> ExportTraceServiceRequest {
+    fn decode<M: Message + Default>(framed: &[u8]) -> M {
         assert_eq!(framed[0], 0, "not compressed");
         let len = u32::from_be_bytes(framed[1..PREFIX_LEN].try_into().unwrap()) as usize;
         assert_eq!(len, framed.len() - PREFIX_LEN, "the prefix says the length");
-        ExportTraceServiceRequest::decode(&framed[PREFIX_LEN..]).expect("valid protobuf")
+        M::decode(&framed[PREFIX_LEN..]).expect("valid protobuf")
+    }
+
+    fn spans(out: &mut Vec<u8>, batch: &Batch) -> Vec<super::super::proto::Span> {
+        trace_request(out, &[], &mut batch.spans().peekable());
+        let request: ExportTraceServiceRequest = decode(out);
+        request.resource_spans[0].scope_spans[0].spans.clone()
+    }
+
+    fn string(s: &str) -> Option<Value> {
+        Some(Value::StringValue(s.into()))
     }
 
     /// Every field the exporter writes, as prost reads it back.
     #[test]
     fn a_span_reads_back_whole() {
-        let mut s = span("GET", Some(0x2122_2324_2526_2728));
-        s.data.attributes.push(KeyValue::new("url.path", "/hello"));
-        s.data.attributes.push(KeyValue::new("ok", true));
-        s.data.attributes.push(KeyValue::new("delta", -5i64));
-        s.data.attributes.push(KeyValue::new("ratio", 0.5f64));
-        s.data.attributes.push(KeyValue::new("empty", ""));
-        let mut event = SpanEvent::new("failing");
-        event.timestamp = at(1_500);
-        event.attributes.push(KeyValue::new("level", "ERROR"));
-        s.data.events.events.push(event);
-        s.data.events.dropped_count = 1;
-        s.data.links.push(SpanLink {
-            trace_id: TraceId::from(7u128),
-            span_id: SpanId::from(8u64),
+        let remote: Context = REMOTE.parse().unwrap();
+        let batch = batch(|| {
+            let s = Span::under(remote, "GET", Level::Info);
+            s.set_kind(tracing::SpanKind::Server);
+            s.attr_str("url.path", &String::from("/hello"));
+            s.attr("ok", true);
+            s.attr("delta", -5i64);
+            s.attr("ratio", 0.5f64);
+            s.attr("empty", "");
+            let n = 7;
+            s.event_with(
+                Level::Error,
+                format_args!("failing {n}"),
+                &[("disk", "sda")],
+            );
+            s.link(remote);
+            s.set_error(format_args!("broken {n}"));
         });
-        s.data.status = types::Status::Error("broken");
+        let data = batch.spans().next().unwrap();
 
         let mut resource = Vec::new();
         resource_attribute(&mut resource, "service.name", "api");
         let mut out = Vec::new();
-        export_request(&mut out, &resource, &[s]);
-        let request = decode(&out);
+        trace_request(&mut out, &resource, &mut batch.spans().peekable());
+        let request: ExportTraceServiceRequest = decode(&out);
 
         let rs = &request.resource_spans[0];
         let service = &rs.resource.as_ref().unwrap().attributes[0];
         assert_eq!(service.key, "service.name");
-        assert_eq!(
-            service.value.as_ref().unwrap().value,
-            Some(Value::StringValue("api".into()))
-        );
+        assert_eq!(service.value.as_ref().unwrap().value, string("api"));
         let ss = &rs.scope_spans[0];
         assert_eq!(ss.scope.as_ref().unwrap().name, SCOPE_NAME);
 
         let span = &ss.spans[0];
         assert_eq!(span.trace_id, (1..=16).collect::<Vec<u8>>());
-        assert_eq!(span.span_id, (0x11..=0x18).collect::<Vec<u8>>());
+        assert_eq!(span.span_id, data.id.to_bytes());
         assert_eq!(span.parent_span_id, (0x21..=0x28).collect::<Vec<u8>>());
         assert_eq!(span.name, "GET");
         assert_eq!(span.kind, SpanKind::Server as i32);
         assert_eq!(
             (span.start_time_unix_nano, span.end_time_unix_nano),
-            (1_000, 2_000)
+            (nanos(data.start), nanos(data.end))
         );
         let values: Vec<_> = span
             .attributes
@@ -326,48 +417,56 @@ mod tests {
         assert_eq!(
             values,
             [
-                ("url.path", Some(Value::StringValue("/hello".into()))),
+                ("level", string("INFO")),
+                ("url.path", string("/hello")),
                 ("ok", Some(Value::BoolValue(true))),
                 ("delta", Some(Value::IntValue(-5))),
                 ("ratio", Some(Value::DoubleValue(0.5))),
-                ("empty", Some(Value::StringValue(String::new()))),
+                ("empty", string("")),
             ]
         );
-        assert_eq!(span.dropped_attributes_count, 3);
-        assert_eq!(span.events[0].name, "failing");
-        assert_eq!(span.events[0].time_unix_nano, 1_500);
-        assert_eq!(span.events[0].attributes[0].key, "level");
-        assert_eq!(span.dropped_events_count, 1);
-        assert_eq!(span.links[0].span_id, 8u64.to_be_bytes());
-        assert_eq!(span.links[0].flags, SpanFlags::SAMPLED);
+        let event = &span.events[0];
+        assert_eq!(event.name, "failing 7");
+        assert_eq!(event.time_unix_nano, nanos(data.events[0].time));
+        let keys: Vec<_> = event.attributes.iter().map(|kv| kv.key.as_str()).collect();
+        assert_eq!(keys, ["level", "disk"]);
+        let remote =
+            SpanFlags::SAMPLED | SpanFlags::CONTEXT_HAS_IS_REMOTE | SpanFlags::CONTEXT_IS_REMOTE;
+        assert_eq!(span.links[0].span_id, span.parent_span_id);
+        assert_eq!((span.links[0].flags, span.flags), (remote, remote));
         let status = span.status.as_ref().unwrap();
         assert_eq!(
             (status.code, status.message.as_str()),
-            (StatusCode::Error as i32, "broken")
-        );
-        assert_eq!(
-            span.flags,
-            SpanFlags::SAMPLED | SpanFlags::CONTEXT_HAS_IS_REMOTE | SpanFlags::CONTEXT_IS_REMOTE
+            (StatusCode::Error as i32, "broken 7")
         );
     }
 
     /// Lengths of one, two and three bytes, the ones past the first moving
-    /// the message up: a span of 100 attributes, and a batch of 400 spans.
+    /// the message up: a full span, and a batch of 400 more.
     #[test]
     fn long_messages_take_longer_lengths() {
-        let mut big = span("big", None);
-        for _ in 0..100 {
-            big.data.attributes.push(KeyValue::new("key", "value"));
-        }
-        let mut batch = vec![big];
-        batch.extend((0..400).map(|_| span("small", None)));
-
+        let batch = batch(|| {
+            let big = Span::root("big", Level::Info);
+            (0..200).for_each(|_| {
+                big.attr("key", "value");
+                big.event(Level::Info, format_args!("event"));
+            });
+            drop(big);
+            (0..400).for_each(|_| drop(Span::root("small", Level::Info)));
+        });
         let mut out = Vec::new();
-        export_request(&mut out, &[], &batch);
-        let spans = &decode(&out).resource_spans[0].scope_spans[0].spans;
+        let spans = spans(&mut out, &batch);
 
         assert_eq!(spans.len(), 401);
-        assert_eq!(spans[0].attributes.len(), 100);
+        assert_eq!(
+            spans[0].attributes.len() as u32 + spans[0].dropped_attributes_count,
+            201
+        );
+        assert_eq!(
+            spans[0].events.len() as u32 + spans[0].dropped_events_count,
+            200
+        );
+        assert!(spans[0].dropped_events_count > 0);
         assert!(spans[0].parent_span_id.is_empty(), "a root has no parent");
         assert_eq!(
             spans[0].flags,
@@ -377,15 +476,47 @@ mod tests {
         assert!(out.len() > 16_384, "a three-byte length was needed");
     }
 
-    /// The buffer is the collector's for good: a batch starts it afresh.
+    /// What a backend would refuse in one message goes in several, each span
+    /// in one of them. The buffer is the same: a request starts it afresh.
     #[test]
-    fn a_second_batch_replaces_the_first() {
-        let mut out = Vec::new();
-        export_request(&mut out, &[], &[span("first", None), span("first", None)]);
-        export_request(&mut out, &[], &[span("second", None)]);
+    fn a_large_batch_is_cut_into_requests() {
+        let text = "x".repeat(60 * 1024);
+        let batch = batch(|| {
+            (0..100).for_each(|_| Span::root("s", Level::Info).attr_str("text", &text));
+        });
+        let mut left = batch.spans().peekable();
+        let (mut out, mut sizes) = (Vec::new(), Vec::new());
+        while left.peek().is_some() {
+            trace_request(&mut out, &[], &mut left);
+            assert!(out.len() < 4 * 1024 * 1024);
+            let request: ExportTraceServiceRequest = decode(&out);
+            sizes.push(request.resource_spans[0].scope_spans[0].spans.len());
+        }
+        assert!(sizes.len() > 1);
+        assert_eq!(sizes.iter().sum::<usize>(), 100);
+    }
 
-        let spans = &decode(&out).resource_spans[0].scope_spans[0].spans;
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].name, "second");
+    #[test]
+    fn an_event_outside_a_span_and_a_loss_read_back_as_logs() {
+        let batch = batch(|| {
+            event_with(Level::Error, format_args!("disk {}", "full"), &[("k", "v")]);
+        });
+        let mut out = Vec::new();
+        logs_request(&mut out, &[], &mut batch.events().peekable());
+        let request: ExportLogsServiceRequest = decode(&out);
+        let log = &request.resource_logs[0].scope_logs[0].log_records[0];
+        assert_eq!(
+            (log.severity_number, log.severity_text.as_str()),
+            (17, "ERROR")
+        );
+        assert_eq!(log.body.as_ref().unwrap().value, string("disk full"));
+        assert_eq!(log.attributes[0].key, "k");
+        assert!(log.trace_id.is_empty() && log.time_unix_nano > 0);
+
+        lost_request(&mut out, &[], 12);
+        let request: ExportLogsServiceRequest = decode(&out);
+        let log = &request.resource_logs[0].scope_logs[0].log_records[0];
+        let count = log.attributes[0].value.as_ref().unwrap();
+        assert_eq!(count.value, Some(Value::IntValue(12)));
     }
 }
