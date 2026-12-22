@@ -29,19 +29,23 @@ const FIXED32: u32 = 5;
 /// `out` is cleared, then holds one gRPC message: its 5-byte prefix, then an
 /// `ExportTraceServiceRequest` of the next spans, as many as fit. `resource`
 /// is a `Resource`'s encoded body, from [`resource_attribute`].
+/// Returns how many.
 pub(super) fn trace_request<'a>(
     out: &mut Vec<u8>,
     resource: &[u8],
     spans: &mut Peekable<impl Iterator<Item = &'a SpanData>>,
-) {
+) -> u64 {
+    let mut count = 0;
     request(out, resource, |out| {
         while out.len() < FULL
             && let Some(data) = spans.next()
         {
+            count += 1;
             // ScopeSpans.spans
             message(out, 2, |out| span(out, data));
         }
     });
+    count
 }
 
 /// Like [`trace_request`], an `ExportLogsServiceRequest` of the next events.
@@ -49,15 +53,18 @@ pub(super) fn logs_request<'a>(
     out: &mut Vec<u8>,
     resource: &[u8],
     events: &mut Peekable<impl Iterator<Item = LooseEvent<'a>>>,
-) {
+) -> u64 {
+    let mut count = 0;
     request(out, resource, |out| {
         while out.len() < FULL
             && let Some(event) = events.next()
         {
+            count += 1;
             // ScopeLogs.log_records
             message(out, 2, |out| log(out, &event));
         }
     });
+    count
 }
 
 /// An `ExportLogsServiceRequest` of one record: `lost` spans or events never
