@@ -1,5 +1,6 @@
-//! A server with telemetry on: a span for each request, exported over
-//! OTLP/gRPC to Jaeger, Tempo or an OpenTelemetry collector.
+//! A server with telemetry on: a span for each request, and how long each route
+//! takes, exported over OTLP/gRPC to an OpenTelemetry collector, or to Jaeger or
+//! Tempo, which only take the spans.
 //!
 //!     podman run --rm -p 16686:16686 -p 4317:4317 docker.io/jaegertracing/jaeger
 //!     # or, to print what is sent: cargo run --example otlp_sink --features otlp
@@ -21,7 +22,7 @@
 //! is dropped, and the server carries on.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slopio::http::{HeaderMap, Method, StatusCode};
 use slopio::runtime::time::Sleep;
@@ -41,6 +42,33 @@ slopio::define_buf_ring!(
 // connection per worker, and small answers, so a small ring.
 slopio::define_buf_ring!(OtlpRing, bgid = 2, buffer_size = 16384, ring_size = 16);
 
+slopio::label! {
+    enum Route {
+        Hello = "/hello",
+        Slow = "/slow",
+        Fail = "/fail",
+        User = "/users/{id}",
+    }
+}
+
+slopio::label! {
+    enum Answer {
+        Ok = "200",
+        Failed = "500",
+        /// The client left first.
+        None = "none",
+    }
+}
+
+slopio::metrics! {
+    static HTTP: HttpMetrics {
+        /// It counts the requests too.
+        duration: Histogram["http.route": Route, "http.response.status_code": Answer]
+            = "http.server.request.duration",
+        active: Gauge["http.route": Route] = "http.server.active_requests",
+    }
+}
+
 fn main() {
     let endpoint: SocketAddr = match std::env::var("OTLP_ENDPOINT") {
         Ok(value) => value
@@ -53,7 +81,7 @@ fn main() {
         version: Some(env!("CARGO_PKG_VERSION").into()),
         host_name: None,
     };
-    println!("listening on http://localhost:8080, exporting spans to {endpoint}");
+    println!("listening on http://localhost:8080, exporting to {endpoint}");
 
     // Built on each worker, which exports its own spans with its index as
     // `service.instance.id`.
@@ -91,17 +119,19 @@ async fn serve() {
 // hang under it.
 
 async fn hello(stream: Stream, params: Params) {
+    let request = Request::start(Route::Hello);
     let span = request_span(&stream, params);
     async {
         let received = read(&stream).await;
         let answer = format!("{received} bytes of body read\n");
-        respond(stream, StatusCode::OK, &answer).await;
+        respond(request, stream, StatusCode::OK, &answer).await;
     }
     .instrument(span)
     .await;
 }
 
 async fn slow(stream: Stream, params: Params) {
+    let request = Request::start(Route::Slow);
     let span = request_span(&stream, params);
     async {
         read(&stream).await;
@@ -111,38 +141,67 @@ async fn slow(stream: Stream, params: Params) {
         Sleep::during(Duration::from_millis(100))
             .instrument(Span::new("wait", Level::Info))
             .await;
-        respond(stream, StatusCode::OK, "slept 100 ms\n").await;
+        respond(request, stream, StatusCode::OK, "slept 100 ms\n").await;
     }
     .instrument(span)
     .await;
 }
 
 async fn fail(stream: Stream, params: Params) {
+    let request = Request::start(Route::Fail);
     let span = request_span(&stream, params);
     async {
         read(&stream).await;
         slopio::error!("failing on purpose");
         let status = StatusCode::INTERNAL_SERVER_ERROR;
-        respond(stream, status, "failed on purpose\n").await;
+        respond(request, stream, status, "failed on purpose\n").await;
     }
     .instrument(span)
     .await;
 }
 
 async fn user(stream: Stream, params: Params) {
+    let request = Request::start(Route::User);
     let id = params.get(&stream, 0).unwrap_or("").to_owned();
     let span = request_span(&stream, params);
     // The id is the request's, not the route's: an attribute, never the name.
     span.attr_str("app.user.id", &id);
     async {
         read(&stream).await;
-        respond(stream, StatusCode::OK, &format!("user {id}\n")).await;
+        respond(request, stream, StatusCode::OK, &format!("user {id}\n")).await;
     }
     .instrument(span)
     .await;
 }
 
 // ---- Telemetry -------------------------------------------------------------
+
+/// Counts a request from its start to its drop, which comes to those whose
+/// client left too.
+struct Request {
+    route: Route,
+    started: Instant,
+    answer: Answer,
+}
+
+impl Request {
+    fn start(route: Route) -> Self {
+        HTTP.active.add(1, route);
+        Self {
+            route,
+            started: Instant::now(),
+            answer: Answer::None,
+        }
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        HTTP.active.add(-1, self.route);
+        HTTP.duration
+            .record(self.started.elapsed(), self.route, self.answer);
+    }
+}
 
 /// OpenTelemetry's HTTP server span, a child of the caller's span when the
 /// request carries a W3C `traceparent`. Named after the route that matched,
@@ -181,11 +240,13 @@ async fn read(stream: &Stream) -> usize {
     received
 }
 
-async fn respond(stream: Stream, status: StatusCode, body: &str) {
+async fn respond(mut request: Request, stream: Stream, status: StatusCode, body: &str) {
     tracing::attr("http.response.status_code", i64::from(status.as_u16()));
     // A server span fails on a 5xx only: a 4xx is the client's error.
+    request.answer = Answer::Ok;
     if status.is_server_error() {
         tracing::set_error(format_args!("answered {status}"));
+        request.answer = Answer::Failed;
     }
     stream.write_headers(status, &HeaderMap::new());
     stream.write_data_final(body.as_bytes()).await;
