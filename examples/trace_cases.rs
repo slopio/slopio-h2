@@ -4,7 +4,8 @@
 //!     (cd tools/trace-audit && cargo run -- -- ../../target/debug/examples/trace_cases)
 //!
 //! Runs every case, or those named. `PER_CORE=1` runs them on every core.
-//! `unfinished` runs only when named: its span is lost, as it should.
+//! Two run only when named: `unfinished`, whose span is lost, as it should, and
+//! `at_end`, which changes what the whole process keeps.
 //! `audit.*` attributes say what the auditor should find.
 
 use std::cell::Cell;
@@ -17,16 +18,16 @@ use std::time::Duration;
 
 use slopio::runtime::time::{Sleep, timeout};
 use slopio::spawn;
-use slopio::tracing::{self, Context, Instrument, Level, Span, SpanKind, event_with};
+use slopio::tracing::{self, Context, Instrument, Level, Sampling, Span, SpanKind, event_with};
 use slopio_h2::otlp::{OtlpCollector, OtlpService};
 
 slopio::define_buf_ring!(OtlpRing, bgid = 1, buffer_size = 16384, ring_size = 16);
 
 type Case = Pin<Box<dyn Future<Output = ()>>>;
 
-const UNFINISHED: &str = "unfinished";
+const ONLY_NAMED: [&str; 2] = ["unfinished", "at_end"];
 
-const CASES: [(&str, fn() -> Case); 15] = [
+const CASES: [(&str, fn() -> Case); 16] = [
     ("text", || Box::pin(text())),
     ("numbers", || Box::pin(numbers())),
     ("limits", || Box::pin(limits())),
@@ -41,7 +42,8 @@ const CASES: [(&str, fn() -> Case); 15] = [
     ("same_key", || Box::pin(same_key())),
     ("large", || Box::pin(large())),
     ("burst", || Box::pin(burst())),
-    (UNFINISHED, || Box::pin(unfinished())),
+    ("unfinished", || Box::pin(unfinished())),
+    ("at_end", || Box::pin(at_end())),
 ];
 
 fn main() {
@@ -63,7 +65,7 @@ fn main() {
 async fn run() {
     let named: Vec<String> = std::env::args().skip(1).collect();
     for (name, case) in CASES {
-        if (named.is_empty() && name != UNFINISHED) || named.iter().any(|n| n == name) {
+        if (named.is_empty() && !ONLY_NAMED.contains(&name)) || named.iter().any(|n| n == name) {
             case().await;
             // Room for the next one in the queue, and for the count below.
             Sleep::during(Duration::from_millis(300)).await;
@@ -360,4 +362,36 @@ async fn burst() {
 /// A span still open when the runtime stops has no end to export.
 async fn unfinished() {
     drop(spawn(ms(60_000).instrument(child("unfinished", "none"))));
+}
+
+/// Of three traces only the slow one and the failed one are sent, whole.
+async fn at_end() {
+    tracing::set_sampling(Sampling::AtEnd {
+        one_in: 0,
+        slower_than: Duration::from_millis(100),
+    });
+    for (request, lasts, fails) in [
+        ("fast", 1, false),
+        ("slow", 150, false),
+        ("failed", 1, true),
+    ] {
+        let before = RECORDS.get();
+        let span = root(request);
+        let work = async {
+            let step = child("step", request);
+            Sleep::during(Duration::from_millis(lasts)).await;
+            if fails {
+                step.set_error(format_args!("broken"));
+            }
+            drop(step);
+            // Still open when the request is over.
+            drop(spawn(ms(30).instrument(child("detached", request))));
+        };
+        work.instrument(span).await;
+        Sleep::during(Duration::from_millis(60)).await;
+        if request == "fast" {
+            RECORDS.set(before);
+        }
+    }
+    tracing::set_sampling(Sampling::All);
 }
