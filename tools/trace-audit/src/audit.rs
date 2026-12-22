@@ -9,19 +9,24 @@
 //!
 //! A log may carry `audit.records`: how many spans and logs its worker made,
 //! itself included. Received, refused and reported lost must add up to it.
+//!
+//! For metrics, see [`Metrics`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use opentelemetry_proto::tonic::collector::{
-    logs::v1::ExportLogsServiceRequest, trace::v1::ExportTraceServiceRequest,
+    logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
+    trace::v1::ExportTraceServiceRequest,
 };
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value::Value};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::{Span, span::SpanKind, status::StatusCode};
 use tonic::codegen::http::HeaderMap;
+
+use crate::metrics::Metrics;
 
 /// `Span.flags`: whether the parent's origin is known, and if it is remote.
 const REMOTE: u32 = 0x300;
@@ -39,6 +44,7 @@ pub struct Received {
     services: BTreeMap<String, usize>,
     spans: Vec<Span>,
     logs: Vec<LogRecord>,
+    metrics: Metrics,
     /// What the sender says it lost.
     lost: i64,
 }
@@ -112,7 +118,20 @@ impl Received {
         }
     }
 
-    fn resource(&mut self, resource: Option<&Resource>, records: usize) {
+    pub fn metrics(&mut self, request: ExportMetricsServiceRequest) {
+        for rm in request.resource_metrics {
+            let metrics: Vec<_> = rm
+                .scope_metrics
+                .into_iter()
+                .flat_map(|s| s.metrics)
+                .collect();
+            let sender = self.resource(rm.resource.as_ref(), metrics.len());
+            self.metrics.receive(&sender, &metrics);
+        }
+    }
+
+    /// The name of the sender.
+    fn resource(&mut self, resource: Option<&Resource>, records: usize) -> String {
         let attributes = resource.map_or(&[][..], |r| &r.attributes);
         let text = |key| get(attributes, key).map(|v| show(Some(v)));
         if records == 0 {
@@ -120,16 +139,18 @@ impl Received {
         }
         let Some(mut name) = text("service.name") else {
             self.problems.push("no service.name".into());
-            return;
+            return String::new();
         };
         if let Some(instance) = text("service.instance.id") {
             let _ = write!(name, " instance {instance}");
         }
-        *self.services.entry(name).or_default() += records;
+        *self.services.entry(name.clone()).or_default() += records;
+        name
     }
 
     pub fn audit(&self) -> Report {
         let mut errors = self.problems.clone();
+        errors.extend(self.metrics.audit());
         errors.extend(
             self.rejected
                 .iter()
@@ -335,6 +356,7 @@ impl Received {
         } else {
             let _ = writeln!(summary, "not checked: how many records the program made");
         }
+        summary.push_str(&self.metrics.summary());
         Report { errors, summary }
     }
 
@@ -366,6 +388,7 @@ impl Received {
             let _ = write!(out, "log {} {}", l.severity_text, show(body(l)));
             attributes(&mut out, &l.attributes);
         }
+        out.push_str(&self.metrics.show());
         out
     }
 }
@@ -387,7 +410,7 @@ fn valid(id: &[u8], len: usize) -> bool {
     id.len() == len && id.iter().any(|b| *b != 0)
 }
 
-fn keys(attributes: &[KeyValue], mut twice: impl FnMut(&str)) {
+pub fn keys(attributes: &[KeyValue], mut twice: impl FnMut(&str)) {
     let mut seen = HashSet::new();
     for kv in attributes {
         if !seen.insert(&kv.key) {
@@ -413,7 +436,7 @@ fn string(v: Option<&AnyValue>) -> Option<&str> {
 }
 
 /// Text is escaped: it is the sender's.
-fn show(v: Option<&Value>) -> String {
+pub fn show(v: Option<&Value>) -> String {
     match v {
         Some(Value::StringValue(v)) => format!("{v:?}"),
         Some(Value::BoolValue(v)) => v.to_string(),

@@ -59,6 +59,11 @@ path = "examples/trace_cases.rs"
 required-features = ["otlp"]
 
 [[example]]
+name = "metric_cases"
+path = "examples/metric_cases.rs"
+required-features = ["otlp"]
+
+[[example]]
 name = "otlp_sink"
 path = "examples/otlp_sink.rs"
 required-features = ["otlp"]

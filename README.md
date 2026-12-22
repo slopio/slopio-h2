@@ -53,15 +53,16 @@ to start rather than fall back.
 ## OTLP
 
 Behind the `otlp` feature, off by default. `OtlpCollector` exports the
-runtime's spans over OTLP/gRPC to Jaeger, Tempo or an OpenTelemetry
-collector; `examples/telemetry_server.rs` shows it end to end, and
+runtime's spans and metrics over OTLP/gRPC to an OpenTelemetry collector, or
+to Jaeger or Tempo, which only take the spans; `examples/telemetry_server.rs` shows it end to end, and
 `examples/otlp_sink.rs` prints what is sent. Events recorded outside any span
 go to the logs service, which Jaeger does not have.
 
 `tools/trace-audit` checks an export rather than printing it, on `tonic` and
 OpenTelemetry's own messages, with no code of ours: ids, parents, times, unique
 keys, and that no record went missing. It can also be slow, refuse requests or
-have no logs service. `examples/trace_cases.rs` gives it edge cases:
+have no logs service. `examples/trace_cases.rs` gives it edge cases, and
+`examples/metric_cases.rs` metrics whose totals it checks:
 
 ```sh
 cargo build --example trace_cases --features otlp

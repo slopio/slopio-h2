@@ -1,7 +1,8 @@
-//! Span export to an OTLP backend (Tempo, Jaeger, an OpenTelemetry collector)
+//! Export of spans and metrics to an OTLP backend (Tempo, Jaeger, an OpenTelemetry collector)
 //! over OTLP/gRPC, as a collector for the runtime's tracing. Events recorded
 //! outside any span go to its logs service, which a traces-only backend such as
-//! Jaeger does not have: it refuses them, and they are lost.
+//! Jaeger does not have: it refuses them, and they are lost. So does it the
+//! metrics.
 //!
 //! ```ignore
 //! let endpoint = "127.0.0.1:4317".parse()?;
@@ -17,7 +18,7 @@ pub mod proto;
 
 use std::marker::PhantomData;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use slopio::net::BufRingSpec;
 use slopio::runtime::time::timeout;
@@ -29,8 +30,12 @@ use crate::grpc::GrpcClient;
 const TRACES: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
 const LOGS: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
 
+const METRICS: &str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
+
 /// A request still unanswered after this is given up, what it held lost.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const METRICS_EVERY: Duration = Duration::from_secs(10);
 
 /// What the encoding buffer keeps between batches. A burst may grow it past
 /// this; it is given back once the burst is sent.
@@ -53,6 +58,9 @@ pub struct OtlpCollector<U> {
     resource: Vec<u8>,
     /// Each batch is encoded here, gRPC prefix and all.
     buffer: Vec<u8>,
+    metrics_every: Option<Duration>,
+    /// What the metrics are counted from.
+    started: SystemTime,
     _ring: PhantomData<fn() -> U>,
 }
 
@@ -70,8 +78,24 @@ impl<U: BufRingSpec + 'static> OtlpCollector<U> {
             client,
             resource: resource(service),
             buffer: Vec::new(),
+            metrics_every: Some(METRICS_EVERY),
+            started: SystemTime::now(),
             _ring: PhantomData,
         }
+    }
+
+    /// Send what [`slopio::metrics`] counted at this interval, instead of every
+    /// ten seconds; `None` for never, to a backend that takes traces only.
+    ///
+    /// # Panics
+    /// If it is zero.
+    pub fn send_metrics_every(mut self, every: Option<Duration>) -> Self {
+        assert!(
+            every != Some(Duration::ZERO),
+            "metrics sent without a pause"
+        );
+        self.metrics_every = every;
+        self
     }
 }
 
@@ -91,12 +115,28 @@ impl<U: BufRingSpec + 'static> Collector for OtlpCollector<U> {
             encode::lost_request(&mut self.buffer, &self.resource, batch.dropped());
             self.send(LOGS).await;
         }
-        self.buffer.clear();
-        self.buffer.shrink_to(BUFFER_KEPT);
+        self.trim();
+    }
+
+    fn metrics_every(&self) -> Option<Duration> {
+        self.metrics_every
+    }
+
+    async fn export_metrics(&mut self) {
+        let mut from = 0;
+        while encode::metrics_request(&mut self.buffer, &self.resource, &mut from, self.started) {
+            self.send(METRICS).await;
+        }
+        self.trim();
     }
 }
 
 impl<U: BufRingSpec + 'static> OtlpCollector<U> {
+    fn trim(&mut self) {
+        self.buffer.clear();
+        self.buffer.shrink_to(BUFFER_KEPT);
+    }
+
     /// Send the request in `buffer`. A failed one is lost; the client
     /// reconnects for the next.
     async fn send(&self, path: &str) {

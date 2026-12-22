@@ -1,4 +1,4 @@
-//! Prints the spans and logs sent to it over OTLP/gRPC, to check an exporter
+//! Prints the spans, logs and metrics sent to it over OTLP/gRPC, to check an exporter
 //! without a backend.
 //!
 //!     cargo run --example otlp_sink --features otlp
@@ -11,8 +11,9 @@ use std::net::SocketAddr;
 use slopio::http::{HeaderMap, StatusCode};
 use slopio_h2::grpc::{GrpcCall, Status, service};
 use slopio_h2::otlp::proto::{
-    AnyValue, ExportLogsServiceRequest, ExportLogsServiceResponse, ExportTraceServiceRequest,
-    ExportTraceServiceResponse, KeyValue, Resource, Span, SpanKind, any_value::Value,
+    AnyValue, ExportLogsServiceRequest, ExportLogsServiceResponse, ExportMetricsServiceRequest,
+    ExportMetricsServiceResponse, ExportTraceServiceRequest, ExportTraceServiceResponse, KeyValue,
+    Metric, Resource, Span, SpanKind, any_value::Value, metric::Data, number_data_point,
 };
 use slopio_h2::server::{Server, ServerSettings, ServerTransport, Stream};
 
@@ -20,6 +21,7 @@ slopio::define_buf_ring!(Ring, bgid = 0, buffer_size = 65536, ring_size = 64);
 
 const TRACES: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
 const LOGS: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+const METRICS: &str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
 
 fn main() {
     let addr: SocketAddr = std::env::args().nth(1).map_or_else(
@@ -53,6 +55,15 @@ async fn route(call: &GrpcCall) -> Status {
             Ok(Some(request)) => {
                 print!("{}", logs(&request));
                 call.write_message(&ExportLogsServiceResponse::default())
+                    .await;
+            }
+            Ok(None) => return Status::invalid_argument("no request message"),
+            Err(status) => return status,
+        },
+        Some(METRICS) => match call.message().await {
+            Ok(Some(request)) => {
+                print!("{}", metrics(&request));
+                call.write_message(&ExportMetricsServiceResponse::default())
                     .await;
             }
             Ok(None) => return Status::invalid_argument("no request message"),
@@ -131,6 +142,44 @@ fn logs(request: &ExportLogsServiceRequest) -> String {
         }
     }
     out
+}
+
+fn metrics(request: &ExportMetricsServiceRequest) -> String {
+    let mut out = String::new();
+    for rm in &request.resource_metrics {
+        let all = || rm.scope_metrics.iter().flat_map(|s| &s.metrics);
+        header(&mut out, "metrics", all().count(), rm.resource.as_ref());
+        all().for_each(|m| metric(&mut out, m));
+    }
+    out
+}
+
+fn metric(out: &mut String, m: &Metric) {
+    let mut line = |labels: &[KeyValue], value: String| {
+        let _ = write!(out, "  {}", m.name);
+        for kv in labels {
+            let _ = write!(out, " {}={}", kv.key, self::value(kv.value.as_ref()));
+        }
+        let _ = writeln!(out, ": {value} {}", m.unit);
+    };
+    let points = match &m.data {
+        Some(Data::Gauge(gauge)) => &gauge.data_points,
+        Some(Data::Sum(sum)) => &sum.data_points,
+        Some(Data::ExponentialHistogram(histogram)) => {
+            for p in &histogram.data_points {
+                let (n, sum) = (p.count, p.sum.unwrap_or(0.0));
+                line(&p.attributes, format!("{n} in {sum:.6}"));
+            }
+            return;
+        }
+        None => return,
+    };
+    for p in points {
+        let Some(number_data_point::Value::AsInt(n)) = p.value else {
+            continue;
+        };
+        line(&p.attributes, n.to_string());
+    }
 }
 
 fn header(out: &mut String, what: &str, count: usize, resource: Option<&Resource>) {

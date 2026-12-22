@@ -9,12 +9,13 @@
 //! without one, reports on Ctrl-C. Exits with 1 if anything is wrong.
 //!
 //!     --listen ADDR    default 127.0.0.1:4317, port 0 for any
-//!     --show           print every span and log
+//!     --show           print every span and log, and the last of each metric
 //!     --delay MS       answer each request that late
 //!     --refuse N       refuse the first N requests
-//!     --traces-only    have no logs service, as Jaeger
+//!     --traces-only    have no logs nor metrics service, as Jaeger
 
 mod audit;
+mod metrics;
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -25,6 +26,10 @@ use opentelemetry_proto::tonic::collector::{
     logs::v1::{
         ExportLogsServiceRequest, ExportLogsServiceResponse,
         logs_service_server::{LogsService, LogsServiceServer},
+    },
+    metrics::v1::{
+        ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+        metrics_service_server::{MetricsService, MetricsServiceServer},
     },
     trace::v1::{
         ExportTraceServiceRequest, ExportTraceServiceResponse,
@@ -132,6 +137,22 @@ impl LogsService for Sink {
     }
 }
 
+#[tonic::async_trait]
+impl MetricsService for Sink {
+    async fn export(
+        &self,
+        request: Request<ExportMetricsServiceRequest>,
+    ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
+        if self.options.traces_only {
+            return Err(Status::unimplemented(ON_PURPOSE));
+        }
+        // Refused, they lose nothing: the next ones say as much, and more.
+        self.admit(0).await?;
+        self.received.lock().unwrap().metrics(request.into_inner());
+        Ok(Response::new(Default::default()))
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let options = match options() {
@@ -168,7 +189,8 @@ async fn main() -> ExitCode {
             response
         }))
         .add_service(TraceServiceServer::new(sink.clone()))
-        .add_service(LogsServiceServer::new(sink))
+        .add_service(LogsServiceServer::new(sink.clone()))
+        .add_service(MetricsServiceServer::new(sink))
         .serve_with_incoming(TcpListenerStream::new(listener));
     tokio::spawn(async { server.await.expect("server failed") });
 

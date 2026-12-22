@@ -9,6 +9,7 @@
 use std::iter::Peekable;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use slopio::metrics::{self, Distribution, Metric, Point};
 use slopio::tracing::{self, Context, Event, Level, LooseEvent, SpanData, SpanId, Str, Value};
 
 use super::proto::{SpanFlags, SpanKind, StatusCode};
@@ -76,7 +77,122 @@ pub(super) fn lost_request(out: &mut Vec<u8>, resource: &[u8], lost: u64) {
     });
 }
 
-/// What the traces and the logs requests share, down to the field numbers.
+/// An `ExportMetricsServiceRequest` of this worker's metrics, as many as fit,
+/// from the one numbered `from`, which becomes where to go on. `false` if there
+/// was nothing left to send.
+///
+/// All is counted since `start`.
+pub(super) fn metrics_request(
+    out: &mut Vec<u8>,
+    resource: &[u8],
+    from: &mut usize,
+    start: SystemTime,
+) -> bool {
+    let time = (nanos(start), nanos(SystemTime::now()));
+    let (mut number, mut next, mut wrote) = (0, None, false);
+    request(out, resource, |out| {
+        metrics::read(|m| {
+            let this = number;
+            number += 1;
+            if this < *from || next.is_some() {
+                return;
+            }
+            let Some(point) = m.points().next() else {
+                return;
+            };
+            if out.len() >= FULL {
+                next = Some(this);
+                return;
+            }
+            // ScopeMetrics.metrics
+            message(out, 2, |out| metric(out, m, point.value, time));
+            wrote = true;
+        });
+    });
+    *from = next.unwrap_or(number);
+    wrote
+}
+
+/// `like` is the value of any of its points: they are all of one kind.
+fn metric(out: &mut Vec<u8>, m: Metric<'_>, like: metrics::Value<'_>, time: (u64, u64)) {
+    /// `AGGREGATION_TEMPORALITY_CUMULATIVE`: since the start, not the last time.
+    const CUMULATIVE: u64 = 2;
+
+    string(out, 1, m.name());
+    match like {
+        metrics::Value::Counter(_) => message(out, 7, |out| {
+            points(out, m, time);
+            varint_field(out, 2, CUMULATIVE);
+            // Sum.is_monotonic
+            varint_field(out, 3, 1);
+        }),
+        metrics::Value::Gauge(_) => message(out, 5, |out| points(out, m, time)),
+        metrics::Value::Histogram(_) => {
+            string(out, 3, "s");
+            message(out, 10, |out| {
+                points(out, m, time);
+                varint_field(out, 2, CUMULATIVE);
+            });
+        }
+        _ => {}
+    }
+}
+
+/// The `data_points` of a metric, field 1 whatever its kind.
+fn points(out: &mut Vec<u8>, m: Metric<'_>, (start, now): (u64, u64)) {
+    for p in m.points() {
+        message(out, 1, |out| {
+            fixed64(out, 2, start);
+            fixed64(out, 3, now);
+            match p.value {
+                metrics::Value::Counter(n) => number_point(out, &p, n as i64),
+                metrics::Value::Gauge(n) => number_point(out, &p, n),
+                metrics::Value::Histogram(d) => {
+                    labels(out, 1, &p);
+                    distribution(out, d);
+                }
+                _ => {}
+            }
+        });
+    }
+}
+
+/// The rest of a `NumberDataPoint`. A 0 is written: the oneof says which it is.
+fn number_point(out: &mut Vec<u8>, p: &Point<'_>, value: i64) {
+    tag(out, 6, FIXED64);
+    out.extend_from_slice(&value.to_le_bytes());
+    labels(out, 7, p);
+}
+
+/// The rest of an `ExponentialHistogramDataPoint`.
+fn distribution(out: &mut Vec<u8>, d: Distribution<'_>) {
+    fixed64(out, 4, d.count());
+    tag(out, 5, FIXED64);
+    out.extend_from_slice(&d.sum().to_le_bytes());
+    varint_field(out, 6, zigzag(Distribution::SCALE));
+    // Buckets, of positive values: `offset`, then `bucket_counts`, packed.
+    message(out, 8, |out| {
+        let (first, counts) = d.buckets();
+        varint_field(out, 1, zigzag(first));
+        message(out, 2, |out| counts.for_each(|n| varint(out, n)));
+    });
+}
+
+fn labels(out: &mut Vec<u8>, field: u32, p: &Point<'_>) {
+    for (key, value) in p.labels() {
+        message(out, field, |out| {
+            string(out, 1, key);
+            message(out, 2, |out| any_string(out, value));
+        });
+    }
+}
+
+/// A `sint32`: small either side of 0.
+fn zigzag(n: i32) -> u64 {
+    u64::from(((n << 1) ^ (n >> 31)) as u32)
+}
+
+/// What the requests share, down to the field numbers.
 fn request(out: &mut Vec<u8>, resource: &[u8], records: impl FnOnce(&mut Vec<u8>)) {
     out.clear();
     out.extend_from_slice(&[0; PREFIX_LEN]);
@@ -342,10 +458,13 @@ fn varint_into(out: &mut [u8; 10], mut value: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use prost::Message;
+    use std::time::Duration;
+
     use slopio::tracing::{Batch, Exporter, Span, event_with};
 
     use super::super::proto::{
-        ExportLogsServiceRequest, ExportTraceServiceRequest, any_value::Value,
+        ExportLogsServiceRequest, ExportMetricsServiceRequest, ExportTraceServiceRequest,
+        any_value::Value, metric, number_data_point,
     };
     use super::*;
 
@@ -373,6 +492,140 @@ mod tests {
 
     fn string(s: &str) -> Option<Value> {
         Some(Value::StringValue(s.into()))
+    }
+
+    slopio::label! {
+        enum Digit {
+            D0 = "0", D1 = "1", D2 = "2", D3 = "3", D4 = "4", D5 = "5", D6 = "6", D7 = "7",
+        }
+    }
+
+    slopio::metrics! {
+        static SMALL: Small {
+            requests: Counter[route: Digit, "http.outcome": Digit] = "requests",
+            unused: Counter = "unused",
+            open: Gauge = "open",
+            free: Gauge = "free",
+            latency: Histogram[route: Digit] = "latency",
+        }
+    }
+
+    slopio::metrics! {
+        static LARGE: Large {
+            a: Counter[a: Digit, b: Digit, c: Digit, d: Digit] = "a",
+            b: Histogram[a: Digit, b: Digit, c: Digit, d: Digit] = "b",
+            c: Histogram[a: Digit, b: Digit, c: Digit, d: Digit] = "c",
+            d: Histogram[a: Digit, b: Digit, c: Digit, d: Digit] = "d",
+            e: Counter[a: Digit, b: Digit, c: Digit, d: Digit] = "e",
+        }
+    }
+
+    const DIGITS: [Digit; 8] = [
+        Digit::D0,
+        Digit::D1,
+        Digit::D2,
+        Digit::D3,
+        Digit::D4,
+        Digit::D5,
+        Digit::D6,
+        Digit::D7,
+    ];
+
+    /// Each request's metrics, all of them sent.
+    fn metrics_requests(start: SystemTime) -> Vec<Vec<super::super::proto::Metric>> {
+        let (mut out, mut from) = (Vec::new(), 0);
+        let mut requests = Vec::new();
+        while metrics_request(&mut out, &[], &mut from, start) {
+            // What a backend takes by default.
+            assert!(out.len() < 4 * 1024 * 1024);
+            let request: ExportMetricsServiceRequest = decode(&out);
+            requests.push(request.resource_metrics[0].scope_metrics[0].metrics.clone());
+        }
+        requests
+    }
+
+    #[test]
+    fn metrics_read_back_whole() {
+        assert!(
+            metrics_requests(UNIX_EPOCH).is_empty(),
+            "nothing counted yet"
+        );
+
+        SMALL.requests.add(300, Digit::D1, Digit::D2);
+        SMALL.open.add(0);
+        SMALL.free.set(-7);
+        for ms in [13, 13, 18, 1000] {
+            SMALL.latency.record(Duration::from_millis(ms), Digit::D3);
+        }
+        let start = UNIX_EPOCH + Duration::from_nanos(5);
+        let requests = metrics_requests(start);
+        let [metrics] = &requests[..] else {
+            panic!("{} requests", requests.len())
+        };
+        let names: Vec<_> = metrics.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["requests", "open", "free", "latency"]);
+
+        let Some(metric::Data::Sum(sum)) = &metrics[0].data else {
+            panic!("{:?}", metrics[0])
+        };
+        assert!(sum.is_monotonic && sum.aggregation_temporality == 2);
+        let point = &sum.data_points[0];
+        assert_eq!(point.start_time_unix_nano, 5);
+        assert!(point.time_unix_nano > 5);
+        assert_eq!(point.value, Some(number_data_point::Value::AsInt(300)));
+        let labels: Vec<_> = point.attributes.iter().map(|kv| kv.key.as_str()).collect();
+        assert_eq!(labels, ["route", "http.outcome"]);
+        assert_eq!(
+            point.attributes[1].value.as_ref().unwrap().value,
+            string("2")
+        );
+
+        for (m, expected) in [(&metrics[1], 0), (&metrics[2], -7)] {
+            let Some(metric::Data::Gauge(gauge)) = &m.data else {
+                panic!("{m:?}")
+            };
+            let value = gauge.data_points[0].value;
+            assert_eq!(value, Some(number_data_point::Value::AsInt(expected)));
+        }
+
+        assert_eq!(metrics[3].unit, "s");
+        let Some(metric::Data::ExponentialHistogram(histogram)) = &metrics[3].data else {
+            panic!("{:?}", metrics[3])
+        };
+        assert_eq!(histogram.aggregation_temporality, 2);
+        let point = &histogram.data_points[0];
+        assert_eq!((point.count, point.scale), (4, 2));
+        assert!((point.sum.unwrap() - 1.044).abs() < 1e-9);
+        let buckets = point.positive.as_ref().unwrap();
+        // 1 s is where bucket 0 starts.
+        assert_eq!((buckets.offset, buckets.bucket_counts.len()), (-26, 27));
+        assert_eq!(buckets.bucket_counts[..3], [2, 0, 1]);
+        assert_eq!(buckets.bucket_counts[26], 1);
+    }
+
+    #[test]
+    fn many_metrics_take_several_requests_and_each_goes_once() {
+        for (i, a) in DIGITS.into_iter().enumerate() {
+            for b in DIGITS {
+                for c in DIGITS {
+                    for d in DIGITS {
+                        LARGE.a.add(1, a, b, c, d);
+                        LARGE.e.add(1, a, b, c, d);
+                        // Every bucket in between is sent.
+                        for us in [1, 40_000_000] {
+                            let took = Duration::from_micros(us + i as u64);
+                            LARGE.b.record(took, a, b, c, d);
+                            LARGE.c.record(took, a, b, c, d);
+                            LARGE.d.record(took, a, b, c, d);
+                        }
+                    }
+                }
+            }
+        }
+        let requests = metrics_requests(UNIX_EPOCH);
+        assert!(requests.len() > 1);
+        let names: Vec<_> = requests.iter().flatten().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d", "e"]);
     }
 
     /// Every field the exporter writes, as prost reads it back.
