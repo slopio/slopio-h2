@@ -107,3 +107,8 @@ webpki-roots = "1"
 # With `derive` here: the tests are a caller, and define their own messages.
 prost = { version = "0.14", features = ["derive"] }
 slopio = { version = "0.1", features = ["simulation"] }
+
+# Until slopio 0.2 is published: the new tracing and metrics are only there.
+# To remove, and the versions above to raise, before publishing this crate.
+[patch.crates-io]
+slopio = { git = "https://github.com/slopio/slopio", branch = "main" }

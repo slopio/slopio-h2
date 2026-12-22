@@ -27,7 +27,10 @@ type Case = Pin<Box<dyn Future<Output = ()>>>;
 
 const ONLY_NAMED: [&str; 2] = ["unfinished", "at_end"];
 
-const CASES: [(&str, fn() -> Case); 16] = [
+/// What a case runs, by its name.
+type Named = (&'static str, fn() -> Case);
+
+const CASES: [Named; 16] = [
     ("text", || Box::pin(text())),
     ("numbers", || Box::pin(numbers())),
     ("limits", || Box::pin(limits())),
