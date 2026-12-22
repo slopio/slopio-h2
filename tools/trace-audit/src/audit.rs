@@ -165,6 +165,9 @@ impl Received {
                     format!("{} {}", hex(&s.trace_id), hex(&s.span_id)),
                 );
             }
+            if s.flags & 1 == 0 {
+                wrong("sent, but not sampled", String::new());
+            }
             if s.name.is_empty() {
                 wrong("no name", String::new());
             }
@@ -453,6 +456,7 @@ mod tests {
             name: "s".into(),
             kind: SpanKind::Internal as i32,
             start_time_unix_nano: 10,
+            flags: 1,
             end_time_unix_nano: 20,
             ..Default::default()
         }
@@ -483,7 +487,8 @@ mod tests {
 
     #[test]
     fn each_fault_is_caught() {
-        let faults: [(&str, fn(&mut Span)); 14] = [
+        let faults: [(&str, fn(&mut Span)); 15] = [
+            ("sent, but not sampled", |s| s.flags = 0),
             ("span id used twice", |s| s.span_id = vec![1; 8]),
             ("invalid id", |s| s.trace_id = vec![0; 16]),
             ("no name", |s| s.name.clear()),

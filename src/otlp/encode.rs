@@ -166,11 +166,19 @@ fn event(out: &mut Vec<u8>, s: &SpanData, e: &Event) {
 fn link(out: &mut Vec<u8>, l: &Context) {
     bytes(out, 1, &l.trace_id.to_bytes());
     bytes(out, 2, &l.span.to_bytes());
-    let mut flags = SpanFlags::SAMPLED | SpanFlags::CONTEXT_HAS_IS_REMOTE;
+    let mut flags = sampled(l) | SpanFlags::CONTEXT_HAS_IS_REMOTE;
     if l.remote {
         flags |= SpanFlags::CONTEXT_IS_REMOTE;
     }
     fixed32(out, 6, flags);
+}
+
+fn sampled(context: &Context) -> u32 {
+    if context.sampled {
+        SpanFlags::SAMPLED
+    } else {
+        0
+    }
 }
 
 fn log(out: &mut Vec<u8>, e: &LooseEvent<'_>) {
@@ -180,7 +188,7 @@ fn log(out: &mut Vec<u8>, e: &LooseEvent<'_>) {
     attributes(out, 6, e.data, e.data.event_attributes(e.event));
     varint_field(out, 7, e.data.dropped_attributes.into());
     if let Some(context) = e.context {
-        fixed32(out, 8, SpanFlags::SAMPLED);
+        fixed32(out, 8, sampled(&context));
         bytes(out, 9, &context.trace_id.to_bytes());
         bytes(out, 10, &context.span.to_bytes());
     }

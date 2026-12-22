@@ -26,7 +26,7 @@ type Case = Pin<Box<dyn Future<Output = ()>>>;
 
 const UNFINISHED: &str = "unfinished";
 
-const CASES: [(&str, fn() -> Case); 14] = [
+const CASES: [(&str, fn() -> Case); 15] = [
     ("text", || Box::pin(text())),
     ("numbers", || Box::pin(numbers())),
     ("limits", || Box::pin(limits())),
@@ -35,6 +35,7 @@ const CASES: [(&str, fn() -> Case); 14] = [
     ("cancelled", || Box::pin(cancelled())),
     ("killed", || Box::pin(killed())),
     ("remote", || Box::pin(remote())),
+    ("unsampled", || Box::pin(unsampled())),
     ("deep", || Box::pin(deep())),
     ("outside", || Box::pin(outside())),
     ("same_key", || Box::pin(same_key())),
@@ -292,6 +293,19 @@ async fn remote() {
     served.attr("audit.parent", "remote");
     drop(served);
     span.in_scope(|| drop(child("local", "remote")));
+}
+
+/// A caller that does not keep its trace: only the warning is sent.
+async fn unsampled() {
+    let header = CALLER.replace("-01", "-00");
+    let span = Span::under(header.parse().unwrap(), "unsampled", Level::Info);
+    async {
+        tracing::event(Level::Info, format_args!("not sent"));
+        spawn(async { log(format_args!("sent all the same")) }).await;
+        assert_eq!(Context::current().unwrap().to_string(), header);
+    }
+    .instrument(span)
+    .await;
 }
 
 /// Each under the one before.
