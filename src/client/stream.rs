@@ -28,6 +28,13 @@ use crate::shared::connection::{
 #[derive(Debug)]
 struct StreamReset(u32);
 
+/// The code of the peer's RST_STREAM, if that is what `error` reports.
+#[cfg(feature = "grpc")]
+pub(crate) fn reset_code(error: &io::Error) -> Option<u32> {
+    let reset: &StreamReset = error.get_ref()?.downcast_ref()?;
+    Some(reset.0)
+}
+
 impl std::fmt::Display for StreamReset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "stream reset by peer (code {:#x})", self.0)

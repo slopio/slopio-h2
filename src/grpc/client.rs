@@ -6,7 +6,8 @@ use slopio::http::{HeaderMap, HeaderValue, Method, header};
 
 use super::input::GrpcError;
 use super::status::{Code, Status};
-use crate::client::{self, ClientError, Origin, Security};
+use crate::client::{self, ClientError, Origin, Security, reset_code};
+use crate::shared::codec::types::ENHANCE_YOUR_CALM;
 
 const CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/grpc+proto");
 
@@ -113,7 +114,10 @@ impl<S: Security> Client<S> {
             ),
         })?;
 
-        call.write_message_final(request).await?;
+        // Not an answer: a server may respond before it has read the request,
+        // then stop the upload (§8.1), and what it said is still to be read.
+        // With no response behind it, reading fails for the same reason.
+        let _ = call.write_message_final(request).await;
         let reply = call.message::<Resp>().await?;
         let status = call.status().await;
 
@@ -155,6 +159,8 @@ impl Call {
         self.stream.id()
     }
 
+    /// On an error, [`status`](Self::status) says how the call went: the
+    /// server may have answered before it stopped the upload.
     pub async fn write_message<M: prost::Message>(&self, message: &M) -> Result<(), Status> {
         self.write(message, false).await
     }
@@ -304,16 +310,24 @@ impl Call {
 const DEADLINE_PASSED: &str = "the deadline on this call passed";
 
 fn sending_failed(e: &std::io::Error) -> Status {
-    match e.kind() {
-        std::io::ErrorKind::TimedOut => Status::new(Code::DeadlineExceeded, DEADLINE_PASSED),
-        _ => Status::new(Code::Unavailable, "the request could not be sent"),
-    }
+    failed(e, "the request could not be sent")
 }
 
 fn receiving_failed(e: &std::io::Error) -> Status {
-    match e.kind() {
-        std::io::ErrorKind::TimedOut => Status::new(Code::DeadlineExceeded, DEADLINE_PASSED),
-        _ => Status::new(Code::Unavailable, "the call ended early"),
+    failed(e, "the call ended early")
+}
+
+fn failed(e: &std::io::Error, otherwise: &'static str) -> Status {
+    if e.kind() == std::io::ErrorKind::TimedOut {
+        return Status::new(Code::DeadlineExceeded, DEADLINE_PASSED);
+    }
+    match reset_code(e) {
+        // As gRPC maps it. UNAVAILABLE would invite the retry the server is
+        // asking not to get.
+        Some(ENHANCE_YOUR_CALM) => {
+            Status::resource_exhausted("the server reset the call: it asks for less")
+        }
+        _ => Status::new(Code::Unavailable, otherwise),
     }
 }
 

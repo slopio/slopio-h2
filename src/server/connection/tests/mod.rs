@@ -19,6 +19,7 @@ mod grpc;
 mod limits;
 mod logic;
 mod routing;
+mod slow;
 
 use slopio::http;
 use std::time::Duration;
@@ -410,7 +411,9 @@ fn a_request_is_answered_through_the_whole_loop() {
 fn a_control_frame_flood_ends_the_connection() {
     // Past CONTROL_FRAME_BURST with no request frame to clear the count.
     let mut inbound = vec![ReadEvent::Data(a_get())];
-    inbound.extend(pings(super::protocol::CONTROL_FRAME_BURST + 1));
+    // The one DATA frame of the answer allows for a few of its own.
+    let answers = super::protocol::ANSWERS_PER_DATA_FRAME as u32;
+    inbound.extend(pings(super::protocol::CONTROL_FRAME_BURST + answers + 1));
     inbound.push(ReadEvent::Eof);
 
     let written = run_connection(inbound, |_handle, _fd| {});

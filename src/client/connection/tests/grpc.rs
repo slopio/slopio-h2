@@ -4,8 +4,8 @@ use std::time::Duration;
 use slopio::deterministic_testing::ReadEvent;
 
 use super::{
-    DATA, FLAG_END_HEADERS, FLAG_END_STREAM, HEADERS, STATUS_200, WINDOW_UPDATE, frame, literal,
-    server_opening, settle, with_client,
+    DATA, FLAG_END_HEADERS, FLAG_END_STREAM, HEADERS, RST_STREAM, STATUS_200, WINDOW_UPDATE, frame,
+    literal, server_opening, settle, with_client,
 };
 use crate::client::{Connection, PlainText, pool};
 use crate::grpc::{Code, GrpcClient};
@@ -382,6 +382,46 @@ fn a_failed_call_carries_its_code_and_message_back() {
         status.message, "no such user: Ada",
         "§9.1's percent-encoding, undone"
     );
+}
+
+/// What `unary`, then a streaming call's write and status, make of a reset
+/// with `code` and no response before it.
+fn reset_with(code: u32) -> [Code; 3] {
+    let reset = |id: u32| frame(RST_STREAM, 0, id, &code.to_be_bytes());
+    let (seen, _) = with_client(
+        vec![
+            ReadEvent::Data(server_opening()).after(Duration::from_millis(1)),
+            ReadEvent::Data(reset(1)).after(Duration::from_millis(20)),
+            ReadEvent::Data(reset(3)).after(Duration::from_millis(20)),
+            ReadEvent::Eof.after(Duration::from_millis(500)),
+        ],
+        |client| async move {
+            let grpc = over(client);
+            let unary = grpc
+                .unary::<_, HelloReply>(PATH, &HelloRequest::default())
+                .await
+                .expect_err("reset");
+            let call = grpc.call(PATH).await.expect("a call");
+            // Past any window, so it is parked when the reset lands.
+            let large = HelloRequest {
+                name: "a".repeat(1 << 20),
+            };
+            let written = call.write_message(&large).await.expect_err("reset");
+            [unary.code, written.code, call.status().await.code]
+        },
+    );
+    seen
+}
+
+#[test]
+fn a_server_asking_for_less_is_not_reported_as_unavailable() {
+    assert_eq!(reset_with(0xb), [Code::ResourceExhausted; 3]);
+}
+
+/// The control: a reset that says nothing of the sort.
+#[test]
+fn any_other_reset_is_reported_as_unavailable() {
+    assert_eq!(reset_with(0x2), [Code::Unavailable; 3]);
 }
 
 #[test]

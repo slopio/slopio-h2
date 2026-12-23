@@ -2,6 +2,8 @@
 //! `Upgrade: h2c` path.
 
 use std::io;
+#[cfg(feature = "tls")]
+use std::os::fd::RawFd;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
@@ -12,6 +14,8 @@ use slopio::io_driver::operations::sockets::send_vectored::send_vectored_all;
 use slopio::io_driver::operations::sockets::send_vectored_zc::send_vectored_all_zc;
 use slopio::net::{BorrowedBuffer, BufRingSpec, IoBuf, MultiRecv, SocketWrapper};
 use slopio::streams::Stream;
+
+use crate::shared::connection::flush::Progress;
 
 /// What a transport is, as a type: [`PlainText`] or [`Tls`]. Sealed, since the
 /// scheme a connection claims must be the one it runs.
@@ -58,6 +62,10 @@ pub trait Transport: Stream<Item = Result<Self::Buf, RecvError>> + Unpin {
         bufs: Vec<B>,
         may_hold: bool,
     ) -> impl Future<Output = (io::Result<()>, Vec<B>)>;
+
+    /// Where to see how much of what is sent the peer takes, while `send`
+    /// holds the transport.
+    fn progress(&self) -> Progress;
 
     /// Ends our side of the stream: FIN, after close_notify over TLS.
     /// Receiving goes on, for the caller to read out what the peer still
@@ -114,7 +122,7 @@ const OWN_RECV: usize = 64 * 1024;
 /// pauses. Each holds a buffer of the ring every connection on the worker
 /// shares, however few bytes it carries, and a loop stalled in a send decodes
 /// nothing: at the runtime's default of 32, a few such connections empty the
-/// ring for everyone until `FLUSH_TIMEOUT` cuts them. Paused, the peer's
+/// ring for everyone until their flushes are given up on. Paused, the peer's
 /// bytes wait in the socket, for TCP to push back with.
 const RECV_QUEUE_LIMIT: usize = 4;
 
@@ -196,6 +204,10 @@ impl<R: BufRingSpec> Transport for PlainMessages<R, false> {
         send_vectored_all(self.recv.socket(), bufs)
     }
 
+    fn progress(&self) -> Progress {
+        Progress::Socket(self.recv.socket().fd())
+    }
+
     fn shutdown(&mut self) -> impl Future<Output = io::Result<()>> {
         std::future::ready(self.recv.socket().shutdown_write())
     }
@@ -212,6 +224,10 @@ impl<R: BufRingSpec> Transport for PlainMessages<R, true> {
         }
     }
 
+    fn progress(&self) -> Progress {
+        Progress::Socket(self.recv.socket().fd())
+    }
+
     fn shutdown(&mut self) -> impl Future<Output = io::Result<()>> {
         std::future::ready(self.recv.socket().shutdown_write())
     }
@@ -225,12 +241,18 @@ pub const ALPN_H2: &[u8] = b"h2";
 #[cfg(feature = "tls")]
 pub struct KtlsTransport<R: BufRingSpec, S> {
     stream: slopio_tls::KtlsMessages<R, S>,
+    /// Open for as long as `stream` is, which does not lend it.
+    fd: RawFd,
 }
 
 #[cfg(feature = "tls")]
 impl<R: BufRingSpec, S> KtlsTransport<R, S> {
-    pub fn new(stream: slopio_tls::KtlsMessages<R, S>) -> Self {
-        Self { stream }
+    pub fn new(socket: slopio_tls::KtlsSocket<S>) -> Self {
+        let fd = socket.fd();
+        Self {
+            stream: socket.into_messages(),
+            fd,
+        }
     }
 
     /// §3.3: must be `h2`.
@@ -266,6 +288,10 @@ impl<R: BufRingSpec, S> Transport for KtlsTransport<R, S> {
         _may_hold: bool,
     ) -> impl Future<Output = (io::Result<()>, Vec<B>)> {
         self.stream.send_vectored(bufs)
+    }
+
+    fn progress(&self) -> Progress {
+        Progress::Socket(self.fd)
     }
 
     fn shutdown(&mut self) -> impl Future<Output = io::Result<()>> {

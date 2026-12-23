@@ -476,6 +476,93 @@ fn a_waiting_message_keeps_the_credit_held() {
     );
 }
 
+/// A handler that reads nothing, against the smallest messages there are:
+/// far more than are parsed ahead. They wait, uncredited, so what is held is
+/// a window's worth, and one byte past it is the peer's error.
+#[test]
+fn a_flood_of_small_messages_is_held_to_the_window() {
+    const WINDOW: usize = crate::server::connection::STREAM_RECV_WINDOW as usize;
+    let flood = |len: usize| {
+        let body: Vec<u8> = framed(&[]).into_iter().cycle().take(len).collect();
+        let mut events = vec![ReadEvent::Data(opening()).into()];
+        for piece in body.chunks(16_000) {
+            events.push(ReadEvent::Data(frame(DATA, 0, 1, piece)).into());
+        }
+        events.push(ReadEvent::Eof.after(Duration::from_secs(1)));
+        run_connection_with(
+            events,
+            |_, _| {},
+            |stream: Stream| async move {
+                std::future::pending::<()>().await;
+                drop(stream);
+            },
+        )
+    };
+
+    let within = flood(WINDOW);
+    assert!(
+        !within
+            .iter()
+            .any(|f| f.kind == GOAWAY || (f.kind == WINDOW_UPDATE && f.stream_id == 1)),
+        "neither refused nor credited: {within:?}"
+    );
+
+    let past = flood(WINDOW + 1);
+    let goaway = past.iter().find(|f| f.kind == GOAWAY).expect("a GOAWAY");
+    assert_eq!(
+        goaway.payload[4..8],
+        crate::shared::codec::types::FLOW_CONTROL_ERROR.to_be_bytes()
+    );
+}
+
+/// A call may say nothing for as long as it likes between two messages, and
+/// not at all once it has begun one.
+#[test]
+fn a_quiet_call_is_kept_and_a_stalled_message_is_not() {
+    let small = framed(&[b'a'; 40]);
+    let reset_after = |last: &[u8]| {
+        let mut events: Vec<Scripted> = vec![ReadEvent::Data(opening()).into()];
+        // Silent from the start, too: nothing for the first 20 s.
+        for _ in 0..5 {
+            events.push(ReadEvent::Data(frame(DATA, 0, 1, &small)).after(Duration::from_secs(20)));
+        }
+        events.push(ReadEvent::Data(frame(DATA, 0, 1, last)).after(Duration::from_secs(20)));
+        for _ in 0..30 {
+            events.push(
+                ReadEvent::Data(frame(super::PING, 0, 0, &[0; 8])).after(Duration::from_secs(1)),
+            );
+        }
+        events.push(ReadEvent::Eof.after(Duration::from_secs(1)));
+        let taken = std::rc::Rc::new(std::cell::Cell::new(0));
+        let taken_by_handler = std::rc::Rc::clone(&taken);
+        let written = run_connection_with(
+            events,
+            |_, _| {},
+            move |stream: Stream| {
+                let taken = std::rc::Rc::clone(&taken_by_handler);
+                async move {
+                    while let Some(Ok(_)) = stream.message().await {
+                        taken.set(taken.get() + 1);
+                    }
+                }
+            },
+        );
+        let pongs_before = written
+            .iter()
+            .take_while(|f| f.kind != RST_STREAM)
+            .filter(|f| f.kind == super::PING && f.flags == super::FLAG_ACK)
+            .count();
+        (taken.get(), pongs_before)
+    };
+
+    let (taken, pongs) = reset_after(&small);
+    assert_eq!((taken, pongs), (6, 30), "kept to the end");
+
+    let (taken, pongs) = reset_after(&small[..20]);
+    assert_eq!(taken, 5);
+    assert!((4..=12).contains(&pongs), "reset once stalled: {pongs} s");
+}
+
 /// A peer still sending is credited for every message taken, at once: hold
 /// it back and a large message behind a small one never completes.
 #[test]

@@ -1,5 +1,6 @@
 use slopio::http;
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime};
 
@@ -8,6 +9,7 @@ use slopio::http::StatusCode;
 
 #[cfg(feature = "grpc")]
 use crate::grpc::{GrpcError, GrpcFormat, GrpcFrame, GrpcInput};
+use crate::server::Limits;
 use crate::server::connection::shared_with_streams::StreamToken;
 use crate::shared::codec::frames::stream_id::StreamId;
 use crate::shared::{
@@ -18,10 +20,14 @@ use crate::shared::{
     connection::{input_data::InputData, settings::Settings, stream_window::StreamWindow},
 };
 
+mod held;
 mod lifecycle;
+mod pace;
 
+use held::Held;
 pub(crate) use lifecycle::{Farewell, Lifecycle};
 use lifecycle::{Inbound, Outbound};
+use pace::Pace;
 
 enum Input {
     None,
@@ -44,11 +50,16 @@ impl Input {
             _ => None,
         }
     }
-}
 
-/// How long a body is given before its rate is judged at all, so a stream is
-/// never failed for the time it took to get started.
-const BODY_GRACE: Duration = Duration::from_secs(5);
+    fn buffered(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Http(input) => input.buffered(),
+            #[cfg(feature = "grpc")]
+            Self::Grpc(input) => input.buffered(),
+        }
+    }
+}
 
 /// How long a response may have waited on the peer's credit, in total, before
 /// its rate is judged. Only time waiting for credit counts, so a slow handler
@@ -62,12 +73,13 @@ const MIN_SEND_RATE: u64 = 256;
 /// Reached only through an `Rc` shared with the stream task, so everything the
 /// connection mutates while a frame is being decoded lives behind a `Cell`.
 pub struct StreamState {
-    created_at: SystemTime,
     header: Box<Headers>,
     trailers: Cell<Option<Box<Headers>>>,
     lifecycle: Cell<Lifecycle>,
     /// Outlives the peer's half: a body stays readable after END_STREAM.
     input: RefCell<Input>,
+    held: Held,
+    pace: Pace,
     #[cfg(feature = "grpc")]
     grpc: Option<GrpcFormat>,
     sent: Cell<u64>,
@@ -85,7 +97,8 @@ pub struct StreamState {
 impl StreamState {
     pub fn create(
         settings: &Settings,
-        window: u32,
+        limits: &Limits,
+        connection_held: &Rc<Cell<usize>>,
         header: Box<Headers>,
     ) -> Result<Self, StreamViolation> {
         let content_length =
@@ -103,7 +116,10 @@ impl StreamState {
             declared => {
                 #[cfg(feature = "grpc")]
                 let input = match grpc {
-                    Some(format) => Input::Grpc(GrpcInput::new(format, header.fields())),
+                    Some(format) => Input::Grpc(
+                        GrpcInput::new(format, header.fields())
+                            .with_message_limit(limits.max_message_size),
+                    ),
                     None => Input::Http(InputData::new(declared)),
                 };
                 #[cfg(not(feature = "grpc"))]
@@ -112,9 +128,18 @@ impl StreamState {
             }
         };
 
+        let now = slopio::runtime::now();
+        let pace = Pace::new(limits.body_min_rate, now);
+        // No message begun, so nothing owed.
+        #[cfg(feature = "grpc")]
+        if matches!(input, Input::Grpc(_)) {
+            pace.stop(now);
+        }
+
         Ok(Self {
-            created_at: slopio::runtime::now(),
-            window: StreamWindow::new(settings, window),
+            held: Held::new(Rc::clone(connection_held)),
+            pace,
+            window: StreamWindow::new(settings, limits.stream_window),
             #[cfg(feature = "grpc")]
             grpc,
             header,
@@ -129,31 +154,58 @@ impl StreamState {
         })
     }
 
-    /// Floors at zero on a wall clock that stepped backwards, so a clock
-    /// adjustment never fails a request.
-    pub fn age(&self) -> Duration {
-        slopio::runtime::now()
-            .duration_since(self.created_at)
-            .unwrap_or_default()
+    /// Whether the peer holds this stream open rather than sending on it, by
+    /// [`Limits`]'s `body_min_rate`.
+    pub fn body_is_starving(&self) -> bool {
+        // Once the peer has sent it all, whatever time passes is the
+        // handler's.
+        self.lifecycle.get().inbound().is_some_and(Inbound::is_open)
+            && self.pace.is_late(slopio::runtime::now())
     }
 
-    /// A rate and not a deadline: a deadline cannot tell a large upload from
-    /// a slow one. Averaged from the stream opening, so a peer cannot bank
-    /// credit by starting fast and then stalling. `min_rate` is
-    /// [`Limits`](crate::server::Limits)'s `body_min_rate`.
-    ///
-    /// Fails open on a clock that stepped backwards.
-    pub fn body_is_starving(&self, min_rate: u32) -> bool {
-        // Once the peer owes nothing more, whatever time passes is the
-        // handler's.
-        let Some(Inbound::Open(body)) = self.lifecycle.get().inbound() else {
-            return false;
-        };
-        let age = self.age();
-        if age < BODY_GRACE {
-            return false;
+    /// The connection read nothing for that long: neither what the peer sent
+    /// of its body nor the credit it gave.
+    pub fn excuse(&self, unread: Duration) {
+        self.pace.excuse(unread);
+        if let Some(since) = self.send_blocked_since.get() {
+            // Blocked only since a moment ago, it is not blocked from later.
+            let since = (since + unread).min(slopio::runtime::now());
+            self.send_blocked_since.set(Some(since));
         }
-        body.received() < u64::from(min_rate).saturating_mul(age.as_secs())
+    }
+
+    /// After anything is put in the input or taken out of it.
+    ///
+    /// The peer owes bytes unless some wait on the handler: it may be out of
+    /// window then, and could not send if it wanted to. A gRPC peer owes only
+    /// the rest of a message it began.
+    fn input_changed(&self) {
+        let input = self.input.borrow();
+        self.held.set(input.buffered());
+
+        let now = slopio::runtime::now();
+        #[cfg(feature = "grpc")]
+        if let Input::Grpc(input) = &*input {
+            let owes = input.is_inside_message() && !input.has_ready();
+            if !owes || self.pace.is_stopped() {
+                self.pace.restart(now);
+            }
+            if !owes {
+                self.pace.stop(now);
+            }
+            return;
+        }
+        match self.unreleased.get() {
+            0 => self.pace.resume(now),
+            _ => self.pace.stop(now),
+        }
+    }
+
+    /// For a stream whose task is killed: what it had not read is let go of
+    /// now, not when the last reference to the stream is.
+    pub fn discard_input(&self) {
+        *self.input.borrow_mut() = Input::None;
+        self.held.set(0);
     }
 
     pub fn id(&self) -> crate::shared::codec::frames::stream_id::StreamId {
@@ -382,6 +434,8 @@ impl StreamState {
             if input.http().is_none() {
                 return Poll::Ready(None);
             }
+            // The handler's from here on.
+            self.held.set(0);
             Poll::Ready(match std::mem::replace(&mut *input, Input::None) {
                 Input::Http(input) => input.into_oneshot(),
                 _ => None,
@@ -413,15 +467,17 @@ impl StreamState {
     /// WINDOW_UPDATE frames.
     pub fn consume(&self, n: usize) -> u32 {
         let mut input = self.input.borrow_mut();
-        let Some(input) = input.http_mut() else {
+        let Some(body) = input.http_mut() else {
             return 0;
         };
-        let n = n.min(input.available().len());
+        let n = n.min(body.available().len());
         // A oneshot body was credited as it landed: reading it owes nothing.
-        let credited = if input.wakes_per_frame() { n } else { 0 };
-        input.consume(n);
+        let credited = if body.wakes_per_frame() { n } else { 0 };
+        body.consume(n);
+        drop(input);
         // Cannot underflow: `unreleased` counts the same bytes.
         self.unreleased.set(self.unreleased.get() - credited as u32);
+        self.input_changed();
         credited as u32
     }
 
@@ -487,6 +543,8 @@ impl StreamState {
         self.set_inbound(inbound);
         self.unreleased
             .set(self.unreleased.get() + payload.len() as u32 - consumed);
+        self.pace.received(payload.len(), slopio::runtime::now());
+        self.input_changed();
         if wake {
             self.wake();
         }
@@ -501,7 +559,10 @@ impl StreamState {
                 _ => return Poll::Ready(None),
             };
             match taken {
-                Some(taken) => Poll::Ready(Some(taken)),
+                Some(taken) => {
+                    self.input_changed();
+                    Poll::Ready(Some(taken))
+                }
                 None if self.input_ended() => Poll::Ready(None),
                 None => {
                     self.register_waker(cx.waker());

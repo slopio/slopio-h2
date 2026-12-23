@@ -6,7 +6,7 @@ use std::time::Duration;
 use slopio::Bytes;
 use slopio::deterministic_testing::{FakeRing, ReadEvent, Scripted, WriteEvent, simulated_socket};
 use slopio::runtime::RuntimeInner;
-use slopio::runtime::time::timeout;
+use slopio::runtime::time::{Sleep, timeout};
 
 use super::Driver;
 use crate::client::{Body, Connection, PlainText, Unavailable};
@@ -1187,6 +1187,88 @@ fn trailers_end_the_response() {
 
     assert_eq!(seen.0, b"body");
     assert_eq!(seen.1.as_deref(), Some("42"), "§8.1: the trailer section");
+}
+
+/// The loop reads while uploads with credit keep the output full: the peer's
+/// PING, already waiting, is answered before they end. Left waiting instead,
+/// so was the answer to our own PING, and a live connection was given up.
+#[test]
+fn an_upload_with_credit_does_not_stop_the_loop_reading() {
+    const LARGE: u32 = 1 << 30;
+    // §6.5.2: SETTINGS_INITIAL_WINDOW_SIZE.
+    let mut opening = frame(
+        SETTINGS,
+        0,
+        0,
+        &[&[0x00, 0x04][..], &LARGE.to_be_bytes()].concat(),
+    );
+    opening.extend_from_slice(&frame(SETTINGS, FLAG_ACK, 0, &[]));
+    opening.extend_from_slice(&frame(WINDOW_UPDATE, 0, 0, &LARGE.to_be_bytes()));
+
+    let (fake, handle) = FakeRing::builder().virtual_time().build();
+    let socket = simulated_socket();
+    let fd = socket.fd();
+    handle.on_multishot_read(
+        fd,
+        vec![
+            ReadEvent::Data(opening).after(Duration::from_millis(1)),
+            // In the middle of the uploads.
+            ReadEvent::Data(frame(PING, 0, 0, b"are you?")).after(Duration::from_millis(500)),
+            ReadEvent::Eof.after(Duration::from_secs(60)),
+        ],
+    );
+    // The uploads write on during each flush, without ever filling the output:
+    // full, it would park them until the flush is over and be empty then. So
+    // there is more to send at the end of every one.
+    for _ in 0..200 {
+        handle.on_write(fd, WriteEvent::All.after(Duration::from_millis(100)));
+    }
+
+    RuntimeInner::simulated(fake).block_on::<TestRing, _>(
+        async move {
+            slopio::runtime::spawn(async move {
+                let client = Driver::handshake(PlainMessages::<TestRing, false>::new(socket))
+                    .await
+                    .expect("the handshake completed")
+                    .spawn();
+                let uploads: Vec<_> = (0..4)
+                    .map(|_| {
+                        let request = http::Request::post("http://example.test/")
+                            .body(())
+                            .unwrap();
+                        let stream = client.send_request(&request, false).expect("a stream");
+                        slopio::spawn(async move {
+                            for _ in 0..200 {
+                                stream.write(&[7; 1024], false).await.expect("written");
+                                Sleep::during(Duration::from_millis(1)).await;
+                            }
+                            stream.write(&[], true).await.expect("written");
+                        })
+                    })
+                    .collect();
+                for upload in uploads {
+                    upload.await;
+                }
+                // Past the last flushes, and past what was left to read.
+                Sleep::during(Duration::from_secs(1)).await;
+            })
+            .await
+        },
+        |run| run(),
+    );
+    let written = handle.writes(fd).concat();
+
+    let written = frames(&written);
+    let answer = written
+        .iter()
+        .position(|f| f.kind == PING && f.flags & FLAG_ACK != 0)
+        .expect("the PING is answered");
+    let last_data = written
+        .iter()
+        .rposition(|f| f.kind == DATA)
+        .expect("the upload went out");
+    assert_eq!(written[last_data].flags & FLAG_END_STREAM, FLAG_END_STREAM);
+    assert!(answer < last_data, "the PING waited for the whole upload");
 }
 
 /// §6.4.

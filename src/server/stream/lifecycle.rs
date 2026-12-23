@@ -105,6 +105,17 @@ impl Lifecycle {
         }
     }
 
+    /// A response head is out.
+    pub fn is_answered(self) -> bool {
+        matches!(
+            self,
+            Self::Live {
+                outbound: Outbound::Streaming | Outbound::Ended,
+                ..
+            }
+        )
+    }
+
     pub fn input_ended(self) -> bool {
         !self.inbound().is_some_and(Inbound::is_open)
     }

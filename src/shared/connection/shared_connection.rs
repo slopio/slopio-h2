@@ -47,6 +47,9 @@ pub struct ConnectionWindow {
     /// Every DATA byte this window was ever debited for: what the peer's
     /// WINDOW_UPDATEs are measured against.
     sent: Cell<u64>,
+    /// DATA frames that left the peer credit to spare: see
+    /// [`data_frames`](Self::data_frames).
+    data_frames: Cell<u64>,
     /// Debited by `padded_len`, padding included (§6.9.1).
     to_recv: Cell<i32>,
     pending_release: Cell<u32>,
@@ -86,6 +89,13 @@ impl ConnectionWindow {
         self.to_send.set(debited);
         self.sent.set(self.sent.get() + len as u64);
         Ok(())
+    }
+
+    /// DATA frames sent that did not spend the window they went out on. One
+    /// that did was cut to what the peer credited, so how many there are is
+    /// the peer's to choose; of the others, it is the handler's.
+    pub fn data_frames(&self) -> u64 {
+        self.data_frames.get()
     }
 
     /// DATA bytes sent on this connection since it opened.
@@ -192,6 +202,7 @@ impl SharedConnection {
             window: ConnectionWindow {
                 to_send: Cell::new(CONNECTION_INITIAL_WINDOW_SIZE as i32),
                 sent: Cell::new(0),
+                data_frames: Cell::new(0),
                 to_recv: Cell::new(CONNECTION_INITIAL_WINDOW_SIZE as i32),
                 pending_release: Cell::new(0),
                 release_threshold: recv_window / 2,
@@ -248,6 +259,20 @@ impl SharedConnection {
         self.write_headers(stream_id, headers, true);
     }
 
+    /// §6.9.1: one DATA frame, off both windows. `len` is within both.
+    fn debit<S: SendSide>(&self, stream: &S, len: u32) {
+        stream
+            .debit_send(len)
+            .expect("len is within the stream window");
+        self.window
+            .debit_send(len)
+            .expect("len is within the connection window");
+        if stream.available_send().min(self.window.available_send()) > 0 {
+            let frames = &self.window.data_frames;
+            frames.set(frames.get() + 1);
+        }
+    }
+
     /// One DATA frame whose payload `encode` writes straight into the output:
     /// no buffer of its own, no copy. Exactly `len` bytes, which is what is
     /// debited and announced. Only when all of it can go now, in one frame
@@ -271,12 +296,7 @@ impl SharedConnection {
             return false;
         }
 
-        stream
-            .debit_send(len as u32)
-            .expect("len is within the stream window");
-        self.window
-            .debit_send(len as u32)
-            .expect("len is within the connection window");
+        self.debit(stream, len as u32);
         self.write_frame(|out| {
             encode_data_header(out, stream_id, len, end_stream);
             let before = out.len();
@@ -352,12 +372,7 @@ impl SharedConnection {
                 }
 
                 let last = quota == remaining;
-                stream
-                    .debit_send(quota as u32)
-                    .expect("quota is within the stream window");
-                self.window
-                    .debit_send(quota as u32)
-                    .expect("quota is within the connection window");
+                self.debit(stream, quota as u32);
                 let piece = &payload[sent..sent + quota];
                 if attached >= ATTACH_MIN {
                     // The header first: `attach` puts the slice after
@@ -459,12 +474,7 @@ impl SharedConnection {
 
                 let frame = &remaining[..quota];
                 let last = quota == remaining.len();
-                stream
-                    .debit_send(quota as u32)
-                    .expect("quota is within the stream window");
-                self.window
-                    .debit_send(quota as u32)
-                    .expect("quota is within the connection window");
+                self.debit(stream, quota as u32);
                 self.write_frame(|out| {
                     encode_data_header(out, stream_id, frame.len(), end_stream && last);
                     out.extend_from_slice(frame);

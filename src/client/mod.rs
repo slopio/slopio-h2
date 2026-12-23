@@ -44,6 +44,8 @@ pub use pool::{
 pub use shared::Unavailable;
 /// Re-exported: what [`Client::with_dns`] takes.
 pub use slopio_dns::DnsClient;
+#[cfg(feature = "grpc")]
+pub(crate) use stream::reset_code;
 pub use stream::{Body, Stream};
 
 /// Our `SETTINGS_INITIAL_WINDOW_SIZE`. Credit goes back only for bytes the
@@ -76,12 +78,12 @@ pub const IDLE_PING_TICKS: u32 = 12;
 /// once in the meantime.
 pub const IDLE_CLOSE_TICKS: u32 = 18;
 
-/// How long one gather-write may stall before the connection is given up on.
-/// It bounds the whole write, so a peer taking a byte at a time gets no fresh
-/// deadline per byte. Without it a server that stops reading holds the loop
-/// in its send for ever: the keepalive is only asked between turns. The
-/// GOAWAY that ends a connection is one such write, so a peer that stops
-/// reading does not keep a connection it was told is over either.
+/// How often a gather-write that lasts is looked at. A peer that took too
+/// little of it since the last look has stopped reading, and the connection is
+/// given up on; one on a slow link goes on. Without it a server that stops
+/// reading holds the loop in its send for ever: the keepalive is only asked
+/// between turns. The GOAWAY that ends a connection gets this long in all, so
+/// a peer that stops reading does not keep one it was told is over either.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Ticks a keepalive PING may go unanswered before the connection is given up
@@ -224,7 +226,7 @@ pub(crate) async fn connect_tls<U: BufRingSpec + 'static>(
             .await
             .map_err(|e| io::Error::other(TlsHandshake(e)))?;
 
-        let transport = KtlsTransport::<U, _>::new(ktls.into_messages::<U>());
+        let transport = KtlsTransport::<U, _>::new(ktls);
         if transport.alpn() != Some(ALPN_H2) {
             return Err(io::Error::other(
                 "the server did not agree to h2 (§3.3: ALPN is not optional over TLS)",

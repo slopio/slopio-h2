@@ -139,3 +139,168 @@ fn a_silent_connection_is_closed_at_its_idle_timeout() {
 fn the_default_idle_timeout_outlasts_a_minute() {
     assert!(!closed_as_idle(Limits::default()));
 }
+
+/// A gRPC call opened on `id`, and `sent` bytes of a message announced as
+/// `declared` bytes.
+#[cfg(feature = "grpc")]
+fn message_begun(id: u32, declared: usize, sent: usize) -> Vec<u8> {
+    let mut block = vec![0x83, 0x86, 0x84, 0x0f, 0x10, 16];
+    block.extend_from_slice(b"application/grpc");
+    let mut bytes = frame(HEADERS, FLAG_END_HEADERS, id, &block);
+    let mut body = vec![0];
+    body.extend_from_slice(&(declared as u32).to_be_bytes());
+    body.resize(5 + sent, b'x');
+    for piece in body.chunks(16_000) {
+        bytes.extend_from_slice(&frame(super::DATA, 0, id, piece));
+    }
+    bytes
+}
+
+/// As the socket would hand it over, a buffer at a time.
+#[cfg(feature = "grpc")]
+fn reads(bytes: &[u8]) -> impl Iterator<Item = super::Scripted> {
+    bytes
+        .chunks(16_384)
+        .map(|read| ReadEvent::Data(read.to_vec()).into())
+}
+
+#[cfg(feature = "grpc")]
+fn reset_with(written: &[Frame], id: u32, code: u32) -> bool {
+    written.iter().any(|f| {
+        f.kind == RST_STREAM
+            && f.stream_id == id
+            && u32::from_be_bytes(f.payload[..4].try_into().unwrap()) == code
+    })
+}
+
+/// Reads every message, and answers once the body has ended.
+#[cfg(feature = "grpc")]
+async fn drain(stream: crate::server::Stream) {
+    while let Some(message) = stream.message().await {
+        if message.is_err() {
+            break;
+        }
+    }
+    stream.write_headers_final(
+        slopio::http::StatusCode::OK,
+        &slopio::http::HeaderMap::new(),
+    );
+}
+
+#[cfg(feature = "grpc")]
+fn small() -> Limits {
+    Limits {
+        stream_window: 100_000,
+        max_buffered_bytes: 100_000,
+        max_message_size: 100_000,
+        ..Limits::default()
+    }
+}
+
+/// Three messages of 40 KB, none finished, against 100 KB for all: only the
+/// one that went past it is reset. What it held goes with it, so the others
+/// finish, and so does one that comes after.
+#[cfg(feature = "grpc")]
+#[test]
+fn the_stream_past_max_buffered_bytes_is_reset_and_no_other() {
+    use crate::shared::codec::types::ENHANCE_YOUR_CALM;
+
+    let mut bytes = PREFACE.to_vec();
+    bytes.extend_from_slice(&frame(SETTINGS, 0, 0, &[]));
+    for id in [1, 3, 5] {
+        bytes.extend_from_slice(&message_begun(id, 40_001, 40_000));
+    }
+    let mut rest = Vec::new();
+    for id in [1, 3] {
+        rest.extend_from_slice(&frame(super::DATA, FLAG_END_STREAM, id, b"x"));
+    }
+    rest.extend_from_slice(&message_begun(7, 90_000, 90_000));
+    rest.extend_from_slice(&frame(super::DATA, FLAG_END_STREAM, 7, &[]));
+
+    bytes.extend_from_slice(&rest);
+    let written = run_connection_limited(
+        reads(&bytes)
+            .chain([ReadEvent::Eof.after(std::time::Duration::from_secs(1))])
+            .collect(),
+        small(),
+        drain,
+    );
+
+    assert!(reset_with(&written, 5, ENHANCE_YOUR_CALM), "{written:?}");
+    for id in [1, 3, 7] {
+        assert!(
+            written
+                .iter()
+                .any(|f| f.kind == HEADERS && f.stream_id == id),
+            "{id} is answered: {written:?}"
+        );
+    }
+}
+
+/// What a handler takes stops counting: ten times the limit goes through,
+/// a message at a time.
+#[cfg(feature = "grpc")]
+#[test]
+fn messages_taken_no_longer_count_against_max_buffered_bytes() {
+    let mut bytes = PREFACE.to_vec();
+    bytes.extend_from_slice(&frame(SETTINGS, 0, 0, &[]));
+    bytes.extend_from_slice(&message_begun(1, 50_000, 50_000));
+    let mut message = vec![0];
+    message.extend_from_slice(&50_000u32.to_be_bytes());
+    message.resize(5 + 50_000, b'x');
+    for _ in 0..20 {
+        for piece in message.chunks(16_000) {
+            bytes.extend_from_slice(&frame(super::DATA, 0, 1, piece));
+        }
+    }
+    bytes.extend_from_slice(&frame(super::DATA, FLAG_END_STREAM, 1, &[]));
+    let events = reads(&bytes)
+        .chain([ReadEvent::Eof.after(std::time::Duration::from_secs(1))])
+        .collect();
+
+    let written = run_connection_limited(events, small(), drain);
+    assert!(
+        !written
+            .iter()
+            .any(|f| f.kind == RST_STREAM || f.kind == super::GOAWAY),
+        "{written:?}"
+    );
+    assert!(written.iter().any(|f| f.kind == HEADERS), "{written:?}");
+}
+
+#[cfg(feature = "grpc")]
+#[test]
+fn a_message_past_max_message_size_fails_its_call() {
+    use crate::grpc::GrpcError;
+
+    let run = |declared: usize| {
+        let mut bytes = PREFACE.to_vec();
+        bytes.extend_from_slice(&frame(SETTINGS, 0, 0, &[]));
+        bytes.extend_from_slice(&message_begun(1, declared, 1000));
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen_by_handler = std::rc::Rc::clone(&seen);
+        run_connection_limited(
+            vec![
+                ReadEvent::Data(bytes).into(),
+                ReadEvent::Eof.after(std::time::Duration::from_secs(1)),
+            ],
+            Limits {
+                max_message_size: 1000,
+                ..Limits::default()
+            },
+            move |stream: crate::server::Stream| {
+                let seen = std::rc::Rc::clone(&seen_by_handler);
+                async move {
+                    let taken = stream.message().await.map(|m| m.map(|m| m.wire_len() - 5));
+                    *seen.borrow_mut() = Some(taken);
+                }
+            },
+        );
+        seen.take().expect("the handler ran")
+    };
+    assert_eq!(run(1000), Some(Ok(1000)));
+    assert_eq!(
+        run(1001),
+        Some(Err(GrpcError::MessageTooLarge { declared: 1001 }))
+    );
+}

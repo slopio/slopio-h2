@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::net::SocketAddr;
 use std::rc::Rc;
 
@@ -24,7 +25,7 @@ use crate::shared::codec::{
     },
 };
 use crate::shared::connection::{STREAM_ID, SharedConnection, settings::Settings};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// How far stream errors — ours or the peer's — may run ahead of the streams
 /// the connection has finished before it is closed as abusive. Bounds Rapid
@@ -33,15 +34,35 @@ use std::time::SystemTime;
 /// Measured against completed streams, not as a lifetime ceiling: honest
 /// long-lived connections cancel constantly, and an attacker buying budget
 /// would have to complete a real request for every extra reset.
+///
+/// A peer cancelling a stream already being answered is no fault: it waited
+/// for the answer, which is what this attack does not do, and a watch has no
+/// other way to end.
 pub(super) const FAULT_LIMIT: u32 = 100;
+
+/// Faults forgiven at each sweep, so that what is bounded is their rate: calls
+/// cancelled before they were answered are rare on an honest connection, and
+/// still add up to `FAULT_LIMIT` on one that lasts for days.
+pub(super) const FAULTS_FORGIVEN: u32 = 10;
 
 /// Control frames a peer may send in a row without making progress on a
 /// request. PING and SETTINGS each force a frame back (CVE-2019-9512,
 /// CVE-2019-9515). A burst, cleared by progress, not a lifetime total.
 ///
-/// A WINDOW_UPDATE paid for by DATA we sent is not counted: see
-/// [`DATA_PER_WINDOW_UPDATE`].
+/// What answers DATA we sent is not counted: see [`DATA_PER_WINDOW_UPDATE`]
+/// and [`ANSWERS_PER_DATA_FRAME`].
 pub(super) const CONTROL_FRAME_BURST: u32 = 10_000;
+
+/// Control frames forgiven at each sweep, so that a peer that only listens
+/// may send its keepalive PINGs for as long as it does.
+pub(super) const CONTROL_FRAMES_FORGIVEN: u32 = 1000;
+
+/// A WINDOW_UPDATE and a PING. A client may send both on each DATA frame it
+/// reads, to measure how much bandwidth it has (grpc-go does), and on a
+/// stream of small messages that was a flood after some five thousand. Only
+/// for a frame the peer did not cut short by its credit, or crediting a byte
+/// at a time would pay for itself.
+pub(super) const ANSWERS_PER_DATA_FRAME: u64 = 2;
 
 /// DATA bytes sent that pay for one WINDOW_UPDATE, which then spends nothing
 /// of `CONTROL_FRAME_BURST`. A download is progress the peer makes without
@@ -106,9 +127,30 @@ pub struct Protocol<H: Handler> {
     faults: u32,
     control_frames: u32,
     odd_frames: u32,
-    /// How much of the DATA sent has paid for a WINDOW_UPDATE already.
-    window_updates_paid: u64,
+    /// Of the DATA bytes sent, those that paid for a WINDOW_UPDATE.
+    bytes_paid: Paid,
+    /// Of the answers its DATA frames allow the peer, those it has sent.
+    answers_paid: Paid,
     pings_sent: u64,
+}
+
+/// How much of something that only grows has been spent.
+#[derive(Default)]
+struct Paid(u64);
+
+impl Paid {
+    /// Takes one control frame's `price` out of what was `earned` in all, if
+    /// that much is left. What is saved up is capped at a burst's worth, so a
+    /// long download does not buy a flood after it.
+    fn take(&mut self, earned: u64, price: u64) -> bool {
+        let saved = u64::from(CONTROL_FRAME_BURST) * price;
+        self.0 = self.0.max(earned.saturating_sub(saved));
+        let pays = earned - self.0 >= price;
+        if pays {
+            self.0 += price;
+        }
+        pays
+    }
 }
 
 /// §3.4. Apart from `Phase`: the peer can close its half before its preface,
@@ -144,6 +186,8 @@ struct Streams<H: Handler> {
     last_client_stream_id: STREAM_ID,
     goaway_stream_id: Option<STREAM_ID>,
     streams: Rc<LiveStreams>,
+    /// Bytes received and not yet taken by a handler, over every stream.
+    held: Rc<Cell<usize>>,
 }
 
 enum Rejected {
@@ -196,7 +240,7 @@ impl<H: Handler> Streams<H> {
             return Err(Rejected::Refused(REFUSED_STREAM));
         }
 
-        let stream = StreamState::create(settings, self.limits.stream_window, headers)
+        let stream = StreamState::create(settings, &self.limits, &self.held, headers)
             .map_err(Rejected::Violation)?;
         let stream = Rc::new(stream);
         let token = StreamToken::new(
@@ -231,7 +275,11 @@ impl<H: Handler> Streams<H> {
     fn body_is_starving(&self, id: STREAM_ID) -> bool {
         self.streams
             .get(id)
-            .is_some_and(|stream| stream.body_is_starving(self.limits.body_min_rate))
+            .is_some_and(|stream| stream.body_is_starving())
+    }
+
+    fn holds_too_much(&self) -> bool {
+        self.held.get() > self.limits.max_buffered_bytes
     }
 
     fn recv_data(
@@ -280,6 +328,7 @@ impl<H: Handler> Streams<H> {
         // Its task is about to be killed: it must not try to write.
         let before = stream.retire();
         handle.kill();
+        stream.discard_input();
         // Body bytes the task never consumed still hold connection credit.
         shared.release_stream_credit(stream.take_unreleased());
         Some(before)
@@ -361,13 +410,15 @@ impl<H: Handler> Protocol<H> {
                 last_client_stream_id: 0,
                 goaway_stream_id: None,
                 streams: Rc::new(LiveStreams::new()),
+                held: Rc::new(Cell::new(0)),
             },
             greeting: Greeting::AwaitingPreface,
             phase: Phase::Open,
             faults: 0,
             control_frames: 0,
             odd_frames: 0,
-            window_updates_paid: 0,
+            bytes_paid: Paid::default(),
+            answers_paid: Paid::default(),
             pings_sent: 0,
         }
     }
@@ -538,31 +589,46 @@ impl<H: Handler> Protocol<H> {
         }
     }
 
-    /// Whether DATA sent since the last one pays for this WINDOW_UPDATE:
-    /// [`DATA_PER_WINDOW_UPDATE`]. What is saved up is capped at a burst's
-    /// worth, so a long download does not buy a flood after it.
-    fn window_update_is_paid(&mut self) -> bool {
-        let sent = self.shared.window.sent();
-        let saved = CONTROL_FRAME_BURST as u64 * DATA_PER_WINDOW_UPDATE;
-        let paid = self.window_updates_paid.max(sent.saturating_sub(saved));
-        let pays = sent - paid >= DATA_PER_WINDOW_UPDATE;
-        self.window_updates_paid = match pays {
-            true => paid + DATA_PER_WINDOW_UPDATE,
-            false => paid,
-        };
-        pays
+    /// Whether this frame answers DATA of ours, and so is neither counted nor
+    /// progress.
+    fn is_paid(&mut self, kind: FrameKind, flags: u8) -> bool {
+        let window = &self.shared.window;
+        let answers = window.data_frames() * ANSWERS_PER_DATA_FRAME;
+        match kind {
+            FrameKind::WindowUpdate => {
+                self.bytes_paid.take(window.sent(), DATA_PER_WINDOW_UPDATE)
+                    || self.answers_paid.take(answers, 1)
+            }
+            // §6.7: ACK is 0x1.
+            FrameKind::Ping if flags & 0x1 == 0 => self.answers_paid.take(answers, 1),
+            _ => false,
+        }
+    }
+
+    /// The connection read nothing for that long: no stream is late for it.
+    pub(super) fn excuse(&self, unread: Duration) {
+        let _ = self.streams.streams.try_for_each(|stream| {
+            stream.excuse(unread);
+            Ok::<(), ()>(())
+        });
+    }
+
+    /// Every `SWEEP_INTERVAL`, while the peer sends anything at all.
+    pub(super) fn sweep(&mut self) {
+        self.control_frames = self.control_frames.saturating_sub(CONTROL_FRAMES_FORGIVEN);
+        self.faults = self.faults.saturating_sub(FAULTS_FORGIVEN);
+        self.sweep_starving_streams();
     }
 
     /// Event-driven checks never see a stream that sends no DATA, or a writer
     /// parked on a peer that credits nothing — the shapes an attacker picks.
     /// Bounded by `MAX_CONCURRENT_STREAMS`.
-    pub(super) fn sweep_starving_streams(&mut self) {
+    fn sweep_starving_streams(&mut self) {
         // Collected first: resetting inside `try_for_each` would re-enter the
         // borrow it is contracted not to.
         let mut starving: Vec<StreamId> = Vec::new();
-        let min_rate = self.streams.limits.body_min_rate;
         let _ = self.streams.streams.try_for_each(|stream| {
-            if stream.body_is_starving(min_rate) || stream.output_is_starving() {
+            if stream.body_is_starving() || stream.output_is_starving() {
                 starving.push(stream.id());
             }
             Ok::<(), ()>(())
@@ -648,6 +714,14 @@ impl<H: Handler> FrameHandler for Protocol<H> {
             Err(_) => padded_len,
         };
         self.shared.release_stream_credit(spent);
+
+        // The stream that went past it, whichever others hold the rest: it is
+        // the one asking for more. Ended or not, since its handler may never
+        // have had a turn to take any of it.
+        if received.is_ok() && self.streams.holds_too_much() {
+            self.reset_stream(stream_id, ENHANCE_YOUR_CALM);
+            return self.count_fault("too many streams past max_buffered_bytes");
+        }
 
         if received.is_ok()
             && !end_stream
@@ -777,7 +851,8 @@ impl<H: Handler> FrameHandler for Protocol<H> {
     }
 
     /// Counted against `FAULT_LIMIT`, which is what bounds Rapid Reset:
-    /// open-and-cancel in a loop never trips `MAX_CONCURRENT_STREAMS`.
+    /// open-and-cancel in a loop never trips `MAX_CONCURRENT_STREAMS`. Not
+    /// once the stream's response has begun: see `FAULT_LIMIT`.
     fn on_rst_stream(&mut self, stream_id: StreamId, _error_code: u32) {
         let raw: STREAM_ID = stream_id.into();
 
@@ -786,8 +861,13 @@ impl<H: Handler> FrameHandler for Protocol<H> {
             return self.fail_connection(PROTOCOL_ERROR, "RST_STREAM on idle stream");
         }
 
-        self.streams.remove(raw, &self.shared);
-        self.count_fault("too many stream resets");
+        let answered = self
+            .streams
+            .remove(raw, &self.shared)
+            .is_some_and(Lifecycle::is_answered);
+        if !answered {
+            self.count_fault("too many stream resets");
+        }
     }
 
     /// §6.7. The decoder has already enforced stream 0 and the 8-byte length.
@@ -835,11 +915,8 @@ impl<H: Handler> FrameHandler for Protocol<H> {
     /// §3.4: the first frame after the client preface must be its SETTINGS, and
     /// not an ACK.
     fn on_frame(&mut self, kind: FrameKind, _stream_id: StreamId, length: u32, flags: u8) {
-        // DATA is counted in `on_data`, where its padding is off. A
-        // WINDOW_UPDATE that DATA of ours paid for is neither counted nor
-        // progress: it clears no budget.
-        let paid = kind == FrameKind::WindowUpdate && self.window_update_is_paid();
-        if kind != FrameKind::Data && !paid {
+        // DATA is counted in `on_data`, where its padding is off.
+        if kind != FrameKind::Data && !self.is_paid(kind, flags) {
             self.count_frame(FrameWorth::of(kind, length));
         }
 

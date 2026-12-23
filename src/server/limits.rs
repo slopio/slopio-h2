@@ -48,15 +48,35 @@ pub struct Limits {
     /// runtime ends the process 30 s after the signal whatever is still
     /// running: past about 20 s, that is the deadline, not this.
     pub drain_timeout: Duration,
-    /// Bytes per second, averaged from the stream's opening, below which a
-    /// request body still coming is not slow but held, once it has had 5 s
-    /// to get started: its stream is reset
-    /// with ENHANCE_YOUR_CALM and counts against the connection. A floor
-    /// against a peer trickling bytes to hold a stream open, not a service
-    /// level; averaged from the start, so a peer cannot bank time by sending
-    /// fast and then stalling. Zero judges nothing, for a server whose peers
-    /// are trusted, a proxy's own.
+    /// Bytes per second below which a request body still coming is not slow
+    /// but held: its stream is reset with ENHANCE_YOUR_CALM and counts against
+    /// the connection. A floor against a peer trickling bytes to hold a stream
+    /// open, not a service level.
+    ///
+    /// A body has 5 s to get started. Sending faster than the rate buys time
+    /// for a pause, 30 s at most. Time during which bytes wait on the handler
+    /// is not the peer's and does not count, and neither does a gRPC stream's
+    /// between two messages: only one begun and not finished is judged.
+    ///
+    /// Zero judges nothing, for a server whose peers are trusted, a proxy's
+    /// own.
     pub body_min_rate: u32,
+    /// Request bytes one connection may have in memory, over all its streams:
+    /// received, and not yet taken by a handler. What a handler has taken is
+    /// its own, [`Stream::body`](super::Stream::body) included. The stream
+    /// whose DATA goes past it is reset with ENHANCE_YOUR_CALM and counts
+    /// against the connection.
+    ///
+    /// At least `stream_window`. Below `max_concurrent_streams` ×
+    /// `stream_window`, which is the default, a peer that only fills the
+    /// windows it was given can be reset. Above it, what counts is gRPC
+    /// messages larger than a window, credited as they arrive.
+    pub max_buffered_bytes: usize,
+    /// Largest gRPC message a peer may send. One past it fails its call with
+    /// RESOURCE_EXHAUSTED before any of it is kept. At most
+    /// `max_buffered_bytes`, or it could never arrive whole.
+    #[cfg(feature = "grpc")]
+    pub max_message_size: usize,
 }
 
 impl Default for Limits {
@@ -71,6 +91,9 @@ impl Default for Limits {
             // With `DRAIN_GRACE`, inside the runtime's 30 s after a signal.
             drain_timeout: Duration::from_secs(20),
             body_min_rate: 256,
+            max_buffered_bytes: MAX_CONCURRENT_STREAMS as usize * STREAM_RECV_WINDOW as usize,
+            #[cfg(feature = "grpc")]
+            max_message_size: crate::grpc::GrpcInput::MESSAGE_LIMIT,
         }
     }
 }
@@ -91,6 +114,13 @@ impl Limits {
         let every_window = self.max_concurrent_streams as u64 * self.stream_window as u64;
         if every_window > (CONNECTION_RECV_WINDOW - CONNECTION_RECV_WINDOW / 2) as u64 {
             return invalid("max_concurrent_streams × stream_window: at most 2^30");
+        }
+        if self.max_buffered_bytes < self.stream_window as usize {
+            return invalid("max_buffered_bytes: at least stream_window");
+        }
+        #[cfg(feature = "grpc")]
+        if self.max_message_size > self.max_buffered_bytes {
+            return invalid("max_message_size: at most max_buffered_bytes");
         }
         if self.max_header_list_size == 0 {
             return invalid("max_header_list_size: a request needs its pseudo-headers");
@@ -137,6 +167,15 @@ mod tests {
         assert!(refused(Limits {
             max_concurrent_streams: 2048,
             stream_window: 1 << 20,
+            ..base
+        }));
+        assert!(refused(Limits {
+            max_buffered_bytes: base.stream_window as usize - 1,
+            ..base
+        }));
+        #[cfg(feature = "grpc")]
+        assert!(refused(Limits {
+            max_message_size: base.max_buffered_bytes + 1,
             ..base
         }));
         assert!(refused(Limits {

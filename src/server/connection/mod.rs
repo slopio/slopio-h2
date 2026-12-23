@@ -9,7 +9,7 @@ use crate::server::shutdown::Registration;
 use crate::server::{Handler, Limits};
 use crate::shared::{
     codec::frames::FrameDecoder,
-    connection::DryRing,
+    connection::{DryRing, flush::send_while_taken},
     transport::{RecvError, Transport},
 };
 use slopio::runtime::time::timeout;
@@ -43,18 +43,16 @@ const _: () = assert!(
     "every stream holding a full window at once must fit in the announced half of the connection window"
 );
 
-/// How long one gather-write may stall before the connection is closed. It
-/// bounds the whole write, so a peer that accepts a byte at a time gets no
-/// fresh deadline per byte.
+/// How often a gather-write that lasts is looked at. A peer that took too
+/// little of it since the last look has stopped reading, and the connection is
+/// closed; one on a slow link goes on: see
+/// [`send_while_taken`](crate::shared::connection::flush::send_while_taken).
+/// Once the connection is ending it bounds the whole write instead.
 ///
 /// It protects the buffer ring shared by every connection on the worker: a
 /// loop parked in `send` pins ring buffers, so a handful of peers that stop
 /// reading could otherwise empty the ring and fail other connections' recvs
 /// with ENOBUFS.
-///
-/// It effectively sets a minimum bandwidth of `OUTPUT_HIGH_WATER /
-/// FLUSH_TIMEOUT` (~52 KB/s for a full flush), which is strictest on the
-/// largest transfers.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a connection that ends first reads out what its peer still sends,
@@ -141,6 +139,8 @@ pub struct Connection<T: Transport, H: Handler> {
     /// cannot reset the budget (slowloris).
     partial_since: Option<std::time::SystemTime>,
     last_swept: std::time::SystemTime,
+    /// When the peer was last heard from.
+    last_heard: SystemTime,
     probe_sent: Option<SystemTime>,
     idle_timeout: Duration,
     /// `None` outside a `Server`: nothing can stop the connection but itself.
@@ -159,6 +159,7 @@ impl<T: Transport, H: Handler> Connection<T, H> {
             protocol: Protocol::new(handler, peer, limits),
             partial_since: None,
             last_swept: slopio::runtime::now(),
+            last_heard: slopio::runtime::now(),
             probe_sent: None,
             idle_timeout: limits.idle_timeout,
             shutdown: None,
@@ -179,10 +180,10 @@ impl<T: Transport, H: Handler> Connection<T, H> {
         // Silence is measured from here, not counted in ticks: the tick
         // restarts whenever handler output wakes the loop, so a dead peer
         // would otherwise be held for as long as a handler kept writing.
-        let mut last_heard = slopio::runtime::now();
+        self.last_heard = slopio::runtime::now();
         let mut dry = DryRing::default();
         loop {
-            match self.due(last_heard) {
+            match self.due() {
                 Due::Nothing => {}
                 Due::Ping => self.protocol.ping(),
                 // §6.8: the GOAWAY is queued, and the `Closing` drain carries it.
@@ -252,7 +253,7 @@ impl<T: Transport, H: Handler> Connection<T, H> {
                 }
             };
             self.decoder.decode_with(chunk.as_ref(), &mut self.protocol);
-            last_heard = slopio::runtime::now();
+            self.last_heard = slopio::runtime::now();
             self.probe_sent = None;
             self.sweep_if_due();
             if self.drain().await.is_err() {
@@ -313,7 +314,7 @@ impl<T: Transport, H: Handler> Connection<T, H> {
     /// Clocks that step backwards floor at zero, so an adjustment cannot close
     /// a connection.
     #[inline]
-    fn due(&mut self, last_heard: SystemTime) -> Due {
+    fn due(&mut self) -> Due {
         let now = slopio::runtime::now();
         let since = |then: SystemTime| now.duration_since(then).unwrap_or_default();
 
@@ -350,7 +351,7 @@ impl<T: Transport, H: Handler> Connection<T, H> {
             };
         }
 
-        let silent = since(last_heard);
+        let silent = since(self.last_heard);
         if !self.protocol.has_live_streams() {
             return match silent >= self.idle_timeout {
                 true => Due::Close("idle too long"),
@@ -373,7 +374,7 @@ impl<T: Transport, H: Handler> Connection<T, H> {
             .is_ok_and(|since| since >= SWEEP_INTERVAL);
         if due {
             self.last_swept = now;
-            self.protocol.sweep_starving_streams();
+            self.protocol.sweep();
         }
     }
 
@@ -382,20 +383,32 @@ impl<T: Transport, H: Handler> Connection<T, H> {
             return Ok(());
         }
         let bufs = self.protocol.shared().take_output();
-        // Bound before the match: a scrutinee's temporaries would hold the
-        // borrow of `self.transport` into the arms.
-        let sent = timeout(FLUSH_TIMEOUT, self.transport.send(bufs, false)).await;
-        match sent {
-            Ok((result, bufs)) => {
-                self.protocol.shared().restore_output(bufs);
-                result
+        let is_ending = || {
+            let until = self.shutdown.as_ref().and_then(Registration::until);
+            matches!(self.protocol.phase(), Phase::Closing)
+                || until.is_some_and(|until| slopio::runtime::now() >= until)
+        };
+        match send_while_taken(&mut self.transport, bufs, FLUSH_TIMEOUT, is_ending).await {
+            Ok(sent) => {
+                self.protocol.shared().restore_output(sent.bufs);
+                if !sent.waited.is_zero() {
+                    self.excuse(sent.waited);
+                }
+                sent.result
             }
-            // The segments must not come back: a dropped send moves its
-            // chunks and `msghdr` into the driver's keepalive slot so the
-            // kernel can finish reading them after the cancel CQE. Freeing
-            // them here would be unsound.
             Err(()) => Err(io::ErrorKind::TimedOut.into()),
         }
+    }
+
+    /// Nothing was read for that long, so whatever the peer sent then is still
+    /// waiting: none of it counts as its silence.
+    #[cold]
+    fn excuse(&mut self, unread: Duration) {
+        self.last_heard += unread;
+        for since in [&mut self.probe_sent, &mut self.partial_since] {
+            *since = since.map(|since| since + unread);
+        }
+        self.protocol.excuse(unread);
     }
 
     /// A handler writing between polls is caught by `write_frame` waking the

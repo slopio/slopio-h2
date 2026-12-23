@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 pub mod body_length;
+pub mod flush;
 pub mod input_data;
 pub mod output;
 pub mod settings;

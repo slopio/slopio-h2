@@ -97,6 +97,15 @@ impl InputData {
         Ok(())
     }
 
+    /// Bytes in memory. `Capped` keeps what was read of it until it goes.
+    pub fn buffered(&self) -> usize {
+        match self {
+            Self::Capped { data, .. }
+            | Self::BufferedCapped { data, .. }
+            | Self::Uncapped { data } => data.len(),
+        }
+    }
+
     pub fn wakes_per_frame(&self) -> bool {
         !matches!(self, Self::Capped { .. })
     }

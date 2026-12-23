@@ -17,6 +17,7 @@ use crate::shared::codec::frames::{
     stream_id::StreamId,
 };
 use crate::shared::codec::types::{NO_ERROR, Setting};
+use crate::shared::connection::flush::send_while_taken;
 use crate::shared::connection::{CONNECTION_INITIAL_WINDOW_SIZE, DEADLINE_TICK, DryRing};
 use crate::shared::transport::{RecvError, Security, Transport};
 
@@ -211,6 +212,13 @@ impl<T: Transport> Driver<T> {
                 let _ = self.flush().await;
                 break Ended::Failed(self.protocol.failure.unwrap_or("the connection failed"));
             }
+
+            // Now rather than on a later turn: `next_event` reads first, so a
+            // peer that never pauses would keep what we owe it, credit
+            // included, from ever going out.
+            if self.flush().await.is_err() {
+                break Ended::Failed("the connection failed while sending");
+            }
         };
 
         // Streams still in flight must end here, or they wait for ever.
@@ -270,6 +278,10 @@ impl<T: Transport> Driver<T> {
 
     /// Application writes between polls are caught by `write_frame` waking the
     /// waker parked below.
+    ///
+    /// Reads before it flushes: output a writer keeps refilling must not keep
+    /// the peer's frames waiting, its answers to our PINGs among them. Every
+    /// inbound turn flushes on its way out.
     fn next_event(&mut self) -> impl Future<Output = Event<T::Buf>> + '_ {
         let Self {
             transport,
@@ -284,11 +296,13 @@ impl<T: Transport> Driver<T> {
             if finished(shared) {
                 return Poll::Ready(Event::Finished);
             }
-            if !shared.core.output_is_empty() {
-                return Poll::Ready(Event::Flush);
-            }
             match Pin::new(&mut *transport).poll_next(cx) {
                 Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Event::Inbound(chunk)),
+                // An empty ring holds up reading, not writing; the next poll
+                // retries the read.
+                Poll::Ready(Some(Err(RecvError::Later))) if !shared.core.output_is_empty() => {
+                    Poll::Ready(Event::Flush)
+                }
                 Poll::Ready(Some(Err(RecvError::Later))) => Poll::Ready(Event::Retry),
                 Poll::Ready(None) => Poll::Ready(Event::Closed),
                 Poll::Ready(Some(Err(RecvError::Fatal(_)))) => Poll::Ready(Event::Failed),
@@ -317,16 +331,15 @@ impl<T: Transport> Driver<T> {
             return Ok(());
         }
         let bufs = self.protocol.shared.core.take_output();
-        // Bound before the match: a scrutinee's temporaries would hold the
-        // borrow of `self.transport` into the arms.
-        let sent = timeout(FLUSH_TIMEOUT, self.transport.send(bufs, false)).await;
-        match sent {
-            Ok((result, bufs)) => {
-                self.protocol.shared.core.restore_output(bufs);
-                result
+        let is_ending = || self.protocol.is_closing();
+        match send_while_taken(&mut self.transport, bufs, FLUSH_TIMEOUT, is_ending).await {
+            Ok(sent) => {
+                self.protocol.shared.core.restore_output(sent.bufs);
+                if !sent.waited.is_zero() {
+                    self.protocol.keepalive.excuse(sent.waited);
+                }
+                sent.result
             }
-            // The segments must not come back: a dropped send hands them to
-            // the driver, which keeps them until the kernel is done with them.
             Err(()) => Err(io::ErrorKind::TimedOut.into()),
         }
     }

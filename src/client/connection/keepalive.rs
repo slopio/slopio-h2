@@ -7,7 +7,7 @@
 //!
 //! [`DEADLINE_TICK`]: crate::shared::connection::DEADLINE_TICK
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::client::{ACTIVE_PING_TICKS, IDLE_PING_TICKS, PING_TIMEOUT_TICKS};
 use crate::shared::connection::DEADLINE_TICK;
@@ -43,6 +43,13 @@ impl Keepalive {
     pub(super) fn heard(&mut self, now: SystemTime) {
         self.last_heard = now;
         self.probe_sent = None;
+    }
+
+    /// Nothing was read for that long, so an answer may be waiting: it is not
+    /// the peer's silence.
+    pub(super) fn excuse(&mut self, unread: Duration) {
+        self.last_heard += unread;
+        self.probe_sent = self.probe_sent.map(|sent| sent + unread);
     }
 
     /// §6.7: an ACK is ours only if it carries the opaque we sent.
@@ -82,7 +89,6 @@ impl Keepalive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn start() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000)
@@ -137,6 +143,22 @@ mod tests {
         assert!(matches!(
             keepalive.due(start() + ticks(IDLE_PING_TICKS), false),
             Due::Ping(_)
+        ));
+    }
+
+    #[test]
+    fn time_nothing_was_read_in_is_not_silence() {
+        let mut keepalive = Keepalive::new(start());
+        let asked = start() + ticks(ACTIVE_PING_TICKS);
+        assert!(matches!(keepalive.due(asked, true), Due::Ping(_)));
+
+        // A send that lasted past the whole budget, the answer behind it.
+        let long = ticks(PING_TIMEOUT_TICKS * 3);
+        keepalive.excuse(long);
+        assert!(matches!(keepalive.due(asked + long, true), Due::Nothing));
+        assert!(matches!(
+            keepalive.due(asked + long + ticks(PING_TIMEOUT_TICKS), true),
+            Due::Unanswered
         ));
     }
 

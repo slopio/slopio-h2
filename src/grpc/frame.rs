@@ -31,6 +31,10 @@ impl Accumulating {
         self.expected - self.bytes.len()
     }
 
+    pub fn received(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Appends `payload`, all of it or none of it. Cutting it at
     /// [`missing`](Self::missing) is the caller's: what is past the cut is the
     /// next prefix's.

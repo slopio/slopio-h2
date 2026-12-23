@@ -287,7 +287,9 @@ fn a_download_crediting_what_it_reads_is_not_a_flood() {
 /// byte at a time sends far more WINDOW_UPDATEs than the download paid for.
 #[test]
 fn a_download_does_not_pay_for_a_window_update_per_byte() {
-    use super::super::protocol::{CONTROL_FRAME_BURST, DATA_PER_WINDOW_UPDATE};
+    use super::super::protocol::{
+        ANSWERS_PER_DATA_FRAME, CONTROL_FRAME_BURST, DATA_PER_WINDOW_UPDATE,
+    };
 
     let mut bytes = preface();
     bytes.extend_from_slice(&frame(
@@ -298,7 +300,8 @@ fn a_download_does_not_pay_for_a_window_update_per_byte() {
     ));
     // The echo handler's answer is all the DATA this connection ever sends.
     let answer = b"read 0 bytes\n".len() as u64;
-    let paid = answer / DATA_PER_WINDOW_UPDATE;
+    // In one frame.
+    let paid = answer / DATA_PER_WINDOW_UPDATE + ANSWERS_PER_DATA_FRAME;
     for _ in 0..paid + CONTROL_FRAME_BURST as u64 + 1 {
         bytes.extend_from_slice(&frame(WINDOW_UPDATE, 0, 0, &1u32.to_be_bytes()));
     }
@@ -309,6 +312,188 @@ fn a_download_does_not_pay_for_a_window_update_per_byte() {
         goaway(&run_connection(inbound, |_, _| {})).expect("the flood was answered with a GOAWAY");
     assert_eq!(code, ENHANCE_YOUR_CALM);
     assert_eq!(reason, "too many control frames");
+}
+
+/// Small messages, `PER_ROUND` at a time, for as many rounds as it is told.
+const PER_ROUND: usize = 10;
+
+async fn small_messages(stream: crate::server::Stream, rounds: usize) {
+    stream.write_headers(
+        slopio::http::StatusCode::OK,
+        &slopio::http::HeaderMap::new(),
+    );
+    for _ in 0..rounds {
+        for _ in 0..PER_ROUND {
+            stream.write_data(&[7; 20]).await;
+        }
+        slopio::runtime::time::Sleep::during(Duration::from_millis(10)).await;
+    }
+    stream.write_data_final(b"").await;
+}
+
+/// Regression: a client measuring its bandwidth credits each DATA frame and
+/// sends a PING behind it, and a long stream of small messages has no request
+/// frame to clear the count: the connection ended after some five thousand.
+#[test]
+fn a_ping_for_each_small_message_is_not_a_flood() {
+    const ROUNDS: usize = 1200;
+    // Room for all of it on the stream: only the connection is credited.
+    let mut first = preface_with_window(1 << 20);
+    first.extend_from_slice(&frame(
+        HEADERS,
+        FLAG_END_HEADERS | FLAG_END_STREAM,
+        1,
+        GET_BLOCK,
+    ));
+    let mut answers = Vec::new();
+    for _ in 0..PER_ROUND {
+        answers.extend_from_slice(&frame(WINDOW_UPDATE, 0, 0, &20u32.to_be_bytes()));
+        answers.extend_from_slice(&frame(PING, 0, 0, b"how fast"));
+    }
+    let mut inbound: Vec<Scripted> = vec![ReadEvent::Data(first).into()];
+    inbound.extend(
+        (0..ROUNDS).map(|_| ReadEvent::Data(answers.clone()).after(Duration::from_millis(10))),
+    );
+    inbound.push(ReadEvent::Eof.after(Duration::from_secs(60)));
+
+    let written = super::run_connection_with(
+        inbound,
+        |_, _| {},
+        |stream: crate::server::Stream| small_messages(stream, ROUNDS),
+    );
+    assert_eq!(
+        goaway(&written),
+        None,
+        "the answers were counted as a flood"
+    );
+    let pongs = written.iter().filter(|f| f.kind == PING).count();
+    assert_eq!(pongs, ROUNDS * PER_ROUND, "each was answered");
+}
+
+/// The attack that allowance must not open: a peer crediting one byte at a
+/// time chooses how many DATA frames there are, so they pay for nothing.
+#[test]
+fn a_download_credited_a_byte_at_a_time_is_still_a_flood() {
+    // §6.9.2: no window but what each WINDOW_UPDATE opens.
+    let mut first = preface_with_window(0);
+    first.extend_from_slice(&frame(
+        HEADERS,
+        FLAG_END_HEADERS | FLAG_END_STREAM,
+        1,
+        GET_BLOCK,
+    ));
+    let mut inbound: Vec<Scripted> = vec![ReadEvent::Data(first).into()];
+    let one = frame(WINDOW_UPDATE, 0, 1, &1u32.to_be_bytes());
+    inbound.extend(
+        (0..super::super::protocol::CONTROL_FRAME_BURST + 100)
+            .map(|_| ReadEvent::Data(one.clone()).into()),
+    );
+    inbound.push(ReadEvent::Eof.after(Duration::from_secs(1)));
+
+    let written = super::run_connection_with(inbound, |_, _| {}, super::a_download);
+    assert!(
+        written.iter().filter(|f| f.kind == DATA).count() > 1000,
+        "a frame for each byte credited"
+    );
+    let (code, reason) = goaway(&written).expect("the flood was answered with a GOAWAY");
+    assert_eq!(code, ENHANCE_YOUR_CALM);
+    assert_eq!(reason, "too many control frames");
+}
+
+/// What each budget bounds is a rate. `count` of `bytes`, a pause, and as
+/// many again: whether the connection outlived both.
+fn survives_twice(count: u32, bytes: impl Fn(u32) -> Vec<u8>, pause: Duration) -> bool {
+    let mut inbound: Vec<Scripted> = vec![ReadEvent::Data(preface()).into()];
+    for half in 0..2 {
+        // Enough sweeps for the first half to be forgiven.
+        for _ in 0..20 {
+            inbound.push(ReadEvent::Data(frame(PING, 0, 0, &[0; 8])).after(pause / 20));
+        }
+        let sent: Vec<u8> = (0..count).flat_map(|n| bytes(half * count + n)).collect();
+        inbound.extend(
+            sent.chunks(16_000)
+                .map(|piece| ReadEvent::Data(piece.to_vec()).into()),
+        );
+    }
+    inbound.push(ReadEvent::Eof.after(Duration::from_secs(1)));
+    goaway(&super::run_connection_with(inbound, |_, _| {}, super::echo)).is_none()
+}
+
+#[test]
+fn pings_spread_over_time_are_not_a_flood() {
+    let count = super::super::protocol::CONTROL_FRAME_BURST - 100;
+    let ping = |_| frame(PING, 0, 0, b"still on");
+    assert!(survives_twice(count, ping, Duration::from_secs(100)));
+}
+
+#[test]
+fn the_same_pings_at_once_are_a_flood() {
+    let count = super::super::protocol::CONTROL_FRAME_BURST - 100;
+    let ping = |_| frame(PING, 0, 0, b"still on");
+    assert!(!survives_twice(count, ping, Duration::from_secs(1)));
+}
+
+/// Opened and cancelled before any answer.
+fn opened_and_cancelled(n: u32) -> Vec<u8> {
+    let id = 1 + 2 * n;
+    let mut bytes = frame(HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, id, GET_BLOCK);
+    bytes.extend_from_slice(&frame(RST_STREAM, 0, id, &0x8u32.to_be_bytes()));
+    bytes
+}
+
+#[test]
+fn cancellations_spread_over_time_are_not_a_rapid_reset() {
+    let count = super::super::protocol::FAULT_LIMIT - 10;
+    assert!(survives_twice(
+        count,
+        opened_and_cancelled,
+        Duration::from_secs(100)
+    ));
+}
+
+#[test]
+fn the_same_cancellations_at_once_are_a_rapid_reset() {
+    let count = super::super::protocol::FAULT_LIMIT - 10;
+    assert!(!survives_twice(
+        count,
+        opened_and_cancelled,
+        Duration::from_secs(1)
+    ));
+}
+
+/// A watch: answered, read, and cancelled, there being no other way to end
+/// it. Three times over what may be cancelled unanswered, and at once.
+#[test]
+fn cancelling_streams_being_answered_is_not_a_rapid_reset() {
+    let mut inbound: Vec<Scripted> = vec![ReadEvent::Data(preface()).into()];
+    let count = super::super::protocol::FAULT_LIMIT * 3;
+    for n in 0..count {
+        let id = 1 + 2 * n;
+        let open = frame(HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, id, GET_BLOCK);
+        let cancel = frame(RST_STREAM, 0, id, &0x8u32.to_be_bytes());
+        inbound.push(ReadEvent::Data(open).into());
+        inbound.push(ReadEvent::Data(cancel).after(Duration::from_millis(10)));
+    }
+    inbound.push(ReadEvent::Eof.after(Duration::from_secs(1)));
+
+    let written = super::run_connection_with(
+        inbound,
+        |_, _| {},
+        |stream: crate::server::Stream| async move {
+            stream.write_headers(
+                slopio::http::StatusCode::OK,
+                &slopio::http::HeaderMap::new(),
+            );
+            stream.write_data(b"first").await;
+            std::future::pending::<()>().await;
+        },
+    );
+    assert_eq!(goaway(&written), None);
+    assert_eq!(
+        written.iter().filter(|f| f.kind == HEADERS).count(),
+        count as usize,
+        "each was answered"
+    );
 }
 
 /// The strict budget must not trip on an RFC 7540 client sending a PRIORITY
@@ -779,6 +964,63 @@ fn reset_for_starving(per_second: usize, seconds: u32, limits: crate::server::Li
         f.kind == RST_STREAM
             && u32::from_be_bytes(f.payload[..4].try_into().unwrap()) == ENHANCE_YOUR_CALM
     })
+}
+
+/// A body sent fast, then nothing: by the average since it opened, 60 KB
+/// paid for four minutes of silence. The handler reads all of it at once.
+#[test]
+fn a_burst_does_not_buy_a_long_stall() {
+    let mut open = preface();
+    open.extend_from_slice(&frame(HEADERS, FLAG_END_HEADERS, 1, GET_BLOCK));
+    let mut inbound: Vec<Scripted> = vec![ReadEvent::Data(open).into()];
+    for _ in 0..6 {
+        inbound.push(ReadEvent::Data(frame(DATA, 0, 1, &[b'x'; 10_000])).into());
+    }
+    // Alive throughout, so that only the stream is to blame.
+    let second = Duration::from_secs(1);
+    for _ in 0..45 {
+        inbound.push(ReadEvent::Data(frame(PING, 0, 0, &[0; 8])).after(second));
+    }
+    inbound.push(ReadEvent::Eof.after(second));
+
+    let written = super::run_connection_limited(inbound, Default::default(), super::echo);
+    let pongs_before = written
+        .iter()
+        .take_while(|f| f.kind != RST_STREAM)
+        .filter(|f| f.kind == PING && f.flags == super::FLAG_ACK)
+        .count();
+    assert!(
+        (28..=37).contains(&pongs_before),
+        "reset 30 s after the burst, or at the sweep after: {pongs_before} s"
+    );
+}
+
+/// The peer fills its window and the handler takes a minute to look at it:
+/// it could not have sent more, so the minute is not held against it.
+#[test]
+fn a_peer_waiting_on_the_handler_is_not_starving_it() {
+    let mut open = preface();
+    open.extend_from_slice(&frame(HEADERS, FLAG_END_HEADERS, 1, GET_BLOCK));
+    open.extend_from_slice(&frame(DATA, 0, 1, &[b'x'; 10_000]));
+
+    let second = Duration::from_secs(1);
+    let mut inbound: Vec<Scripted> = vec![ReadEvent::Data(open).into()];
+    for _ in 0..62 {
+        inbound.push(ReadEvent::Data(frame(PING, 0, 0, &[0; 8])).after(second));
+    }
+    inbound.push(ReadEvent::Data(frame(DATA, FLAG_END_STREAM, 1, b"end")).after(second));
+    inbound.push(ReadEvent::Eof.after(second));
+
+    let written = super::run_connection_limited(
+        inbound,
+        Default::default(),
+        |stream: crate::server::Stream| async move {
+            slopio::runtime::time::Sleep::during(Duration::from_secs(60)).await;
+            super::echo(stream).await;
+        },
+    );
+    assert!(!written.iter().any(|f| f.kind == RST_STREAM), "{written:?}");
+    assert!(written.iter().any(|f| f.kind == HEADERS), "{written:?}");
 }
 
 /// 4 KiB a second, which the default 256 B/s floor serves

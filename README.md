@@ -15,8 +15,8 @@ strict suite included.
   request and writes the response on a `Stream`, and is told who connected.
   A handler that panics fails its own stream, not the connection.
 - **`Limits`** say what one connection may hold and for how long: concurrent
-  streams, flow-control window, header list size, idle and handshake
-  timeouts. A set that does not add up is refused before the server listens.
+  streams, flow-control window, request bytes in memory, message and header
+  list size, idle and handshake timeouts. A set that does not add up is refused before the server listens.
 - **Graceful shutdown**: SIGTERM or SIGINT sends every connection a GOAWAY,
   lets the streams in flight finish up to `drain_timeout`, then cuts the rest.
 - **Defences** against the published HTTP/2 denial-of-service attacks (rapid

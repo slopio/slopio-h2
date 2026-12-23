@@ -84,6 +84,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [dependencies]
 fnv = "1"
+# `TCP_INFO`, for how much of a send the peer has taken.
+libc = "0.2"
 # The HTTP router's path table.
 matchit = "0.9.2"
 # Without `derive`: the library only decodes into its callers' types.
@@ -98,7 +100,6 @@ zerocopy = { version = "0.8", features = ["derive"] }
 
 # `simulation` stays a dev-dependency, so a release build carries no trace of it.
 [dev-dependencies]
-libc = "0.2"
 rcgen = { version = "0.13", features = ["aws_lc_rs"] }
 rustls = "0.23"
 # A dev-dependency: which roots to trust is the application's choice.

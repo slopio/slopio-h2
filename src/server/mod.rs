@@ -203,7 +203,7 @@ async fn serve_tls<U: BufRingSpec + 'static, H: Handler, S: Future<Output = ()>>
                 Ok(ktls) => ktls,
                 Err(_) => return,
             };
-            let transport = KtlsTransport::<U, _>::new(ktls.into_messages::<U>());
+            let transport = KtlsTransport::<U, _>::new(ktls);
             // §3.3: `h2` or nothing, including a peer that offered no ALPN.
             if transport.alpn() != Some(ALPN_H2) {
                 return;
