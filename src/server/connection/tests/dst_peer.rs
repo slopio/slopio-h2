@@ -558,9 +558,9 @@ fn run(seed: u64, journal: Option<&Slot>) -> Result<Summary, String> {
         arrivals.push(AcceptEvent::On(fd).after(gap));
         reports.push((fd, report));
     }
-    // Past the last arrival by more than the timewheel's 10 ms tick, which
-    // a sleep may end early by.
-    let stop = shutdown.then(|| last_arrival + rng.millis(20, 120));
+    // Never before the last arrival, a sleep not ending early, and close to
+    // it: streams opened as the GOAWAY goes out are the ones refused.
+    let stop = shutdown.then(|| last_arrival + rng.millis(0, 60));
     let handlers: Handlers = Rc::default();
     let world = World {
         reports,

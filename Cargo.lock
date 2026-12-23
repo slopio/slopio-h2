@@ -476,8 +476,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slopio"
-version = "0.1.1"
-source = "git+https://github.com/slopio/slopio?branch=main#0f32651afc05f3dbe9ee1363d852c2efee7d8e98"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38533bda28dd480116fb757ed8554809fd742bf47cd776915542df12e7281431"
 dependencies = [
  "bitfield-struct",
  "io-uring",
@@ -491,9 +492,9 @@ dependencies = [
 
 [[package]]
 name = "slopio-dns"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb776d566b258b0301d9590f5323a26f2712ccaa5c386bd5c147ed366a9583ee"
+checksum = "398ca5ebf3d42175cdf73f2baf20df7b4adb5ebc4efd34007506cd0ed22ade75"
 dependencies = [
  "rand",
  "rustc-hash",
@@ -502,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "slopio-h2"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fnv",
  "libc",
@@ -520,9 +521,9 @@ dependencies = [
 
 [[package]]
 name = "slopio-tls"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e77f32b76d9d082a75b0321ac697d40f8b249268822d4706952da5aab53b5a34"
+checksum = "89ef5fa1c8374a87277098ffdb5471c094c1c9d8a832952098e28e84f6ba5a0e"
 dependencies = [
  "libc",
  "rustls",
